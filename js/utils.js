@@ -1,6 +1,6 @@
 /**
  * Bitcoin AI Analyst - Utilities
- * Math functions, formatting helpers, and general utilities
+ * Math functions, statistical distributions, regression, and formatting helpers
  */
 (function() {
   'use strict';
@@ -18,15 +18,50 @@
     return Math.round(num * 100) / 100;
   };
 
-  const formatPercent = (val) =>
+  const formatPrice = (val, decimals = 0) => {
+    if (val === undefined || val === null || !Number.isFinite(val)) return '—';
+    return '$' + val.toLocaleString('en-US', {
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals
+    });
+  };
+
+  const formatCompactUsd = (val) => {
+    if (val === undefined || val === null || !Number.isFinite(val)) return '—';
+    const abs = Math.abs(val);
+    const sign = val < 0 ? '-' : '';
+    if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(2)}B`;
+    if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(1)}M`;
+    if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(0)}K`;
+    return `${sign}$${abs.toFixed(0)}`;
+  };
+
+  const formatPercent = (val, decimals = 4) =>
     (val === undefined || val === null || !Number.isFinite(val))
-      ? '-'
-      : `${(val * 100).toFixed(4)}%`;
+      ? '—'
+      : `${(val * 100).toFixed(decimals)}%`;
+
+  const formatSignedPct = (val, decimals = 2) => {
+    if (val === undefined || val === null || !Number.isFinite(val)) return '—';
+    const pct = val * 100;
+    return `${pct >= 0 ? '+' : ''}${pct.toFixed(decimals)}%`;
+  };
+
+  const formatShortDate = (dateStr) => {
+    if (!dateStr || typeof dateStr !== 'string') return '';
+    const parts = dateStr.split('-');
+    if (parts.length !== 3) return dateStr;
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const m = parseInt(parts[1], 10) - 1;
+    const d = parseInt(parts[2], 10);
+    const y = parts[0].slice(2);
+    return `${months[m] || parts[1]} ${d} '${y}`;
+  };
 
   const getCountDown = (target) => {
-    if (!target) return '-';
+    if (!target) return '—';
     const diff = target - Date.now();
-    if (diff <= 0) return 'Settling...';
+    if (diff <= 0) return 'Settling…';
     const hours = Math.floor(diff / (1000 * 60 * 60));
     const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
     return `${hours}h ${minutes}m`;
@@ -102,9 +137,24 @@
     const sumY = y.reduce((a, b) => a + b, 0);
     const sumXY = x.reduce((sum, xi, i) => sum + xi * y[i], 0);
     const sumXX = x.reduce((sum, xi) => sum + xi * xi, 0);
-    const slope = (n * sumXY - sumX * sumY) / (n * sumXX - sumX * sumX || 1);
+    const denom = n * sumXX - sumX * sumX;
+    const slope = denom === 0 ? 0 : (n * sumXY - sumX * sumY) / denom;
     const intercept = (sumY - slope * sumX) / n;
-    return { slope, intercept };
+
+    // Coefficient of determination (R^2)
+    const meanY = sumY / n;
+    let ssRes = 0;
+    let ssTot = 0;
+    for (let i = 0; i < n; i++) {
+      const pred = slope * x[i] + intercept;
+      const err = y[i] - pred;
+      const tot = y[i] - meanY;
+      ssRes += err * err;
+      ssTot += tot * tot;
+    }
+    const rSquared = ssTot > 0 ? Math.max(0, 1 - ssRes / ssTot) : 0;
+
+    return { slope, intercept, rSquared };
   };
 
   const calculateSigma = (x, y, slope, intercept) => {
@@ -118,7 +168,7 @@
     const p1 = linearRegression(indices, logPrices);
     const s1 = calculateSigma(indices, logPrices, p1.slope, p1.intercept);
     const fX = [], fY = [];
-    
+
     for (let i = 0; i < indices.length; i++) {
       const pred = p1.slope * indices[i] + p1.intercept;
       if (Math.abs(logPrices[i] - pred) < 1.5 * s1) {
@@ -126,11 +176,11 @@
         fY.push(logPrices[i]);
       }
     }
-    
+
     if (fX.length < indices.length * 0.5) {
       return { slope: p1.slope, intercept: p1.intercept, sigma: s1, rSquared: p1.rSquared };
     }
-    
+
     const p2 = linearRegression(fX, fY);
     const s2 = calculateSigma(fX, fY, p2.slope, p2.intercept);
     return { slope: p2.slope, intercept: p2.intercept, sigma: s2, rSquared: p2.rSquared };
@@ -175,8 +225,8 @@
 
     if (percentile >= 97) return { label: 'Extreme Long Crowding', side: 'long' };
     if (percentile >= 90) return { label: 'High Long Bias', side: 'long' };
-    if (percentile <= 3) return { label: 'Extreme Short Crowding', side: 'short' };
-    if (percentile <= 10) return { label: 'High Short Bias', side: 'short' };
+    if (percentile <= 3) return { label: latest < 0 ? 'Extreme Short Crowding' : 'Depressed Carry', side: 'short' };
+    if (percentile <= 10) return { label: latest < 0 ? 'Short Crowding Bias' : 'Low Long Carry', side: 'short' };
     if (latest < 0) return { label: 'Negative Funding', side: 'short' };
 
     return { label: 'Normal', side: null };
@@ -220,7 +270,11 @@
   // Export to namespace
   window.BTC.utils = {
     smartRound,
+    formatPrice,
+    formatCompactUsd,
     formatPercent,
+    formatSignedPct,
+    formatShortDate,
     getCountDown,
     calculateMean,
     calculateStdDev,

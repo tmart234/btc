@@ -1,13 +1,14 @@
 /**
  * Bitcoin AI Analyst - Main Application
- * Core analyzer function and main React App component
+ * Orchestrates multi-timeframe Classical TA + Quantitative AI analysis,
+ * pixel-aligned synchronized chart panes, and dual-lens research desk.
  */
 (function() {
   'use strict';
 
   const React = window.React;
   const ReactDOM = window.ReactDOM;
-  const { useState, useEffect } = React;
+  const { useState, useEffect, useMemo, useCallback } = React;
 
   if (!React || !ReactDOM) {
     throw new Error('Missing React/ReactDOM globals.');
@@ -15,844 +16,1101 @@
 
   const { config, utils, api, analysis, components } = window.BTC;
   const {
-    icons, recharts, MainChartTooltip, RatioBar, StatusChip,
-    TimeframeSelector, SignalCard, TradePlanCard, BacktestCard,
-    FundingWidget, DerivativesWidget
+    CHART_GEOMETRY,
+    icons,
+    recharts,
+    MultiTimeframeStrip,
+    MainChartOverlay,
+    MainChartTooltip,
+    SubPaneTooltip,
+    AnalystSynthesisPanel,
+    FactorAttributionPanel,
+    TradePlanPanel,
+    DerivativesDeskPanel,
+    ClassicalLevelsPanel,
+    BacktestAuditPanel
   } = components;
 
   const {
-    Line, LineChart, XAxis, YAxis, CartesianGrid, Tooltip,
+    Line, XAxis, YAxis, CartesianGrid, Tooltip,
     ResponsiveContainer, ReferenceLine, ReferenceArea,
-    ComposedChart, Bar, Label, Cell
+    ComposedChart, Bar, Label, Cell, Customized
   } = recharts;
-
-  const {
-    Activity, ArrowUp, ArrowDown, RefreshCw, AlertTriangle,
-    Users, Target, Gauge, Zap, Timer, Percent, BrainCircuit, DollarSign
-  } = icons;
-
-  // ============================================
-  // MAIN ANALYZER FUNCTION
-  // ============================================
-
-  const analyzeData = (data, configObj, derivatives, fundingRealTime, timeframeName) => {
-    const closePrices = data.map(d => d.close);
-    const rsiFull = analysis.calculateRSI(closePrices, configObj.rsi);
-    const macdFull = analysis.calculateMACD(closePrices);
-    const atrFull = analysis.calculateATRSeries(data, 14);
-    const sma50Full = analysis.calculateSMA(closePrices, 50);
-    const sma200Full = analysis.calculateSMA(closePrices, 200);
-    const ema9Full = analysis.calculateEMA(closePrices, 9);
-    const { adx: adxVal, slope: adxSlope, adxSeries: adxFull } = analysis.calculateADX(data, 14);
-
-    const sliceStartIndex = Math.max(0, data.length - configObj.days);
-    const slice = data.slice(sliceStartIndex);
-    if (!slice.length) return null;
-
-    const rsi = rsiFull[rsiFull.length - 1];
-    const macdSlice = macdFull.slice(sliceStartIndex);
-    const atrSlice = atrFull.slice(sliceStartIndex);
-
-    let maLineSlice = [];
-    let maFilterFull = [];
-
-    if (timeframeName === 'short') {
-      maLineSlice = ema9Full.slice(sliceStartIndex);
-      maFilterFull = ema9Full;
-    } else if (timeframeName === 'medium') {
-      maLineSlice = sma50Full.slice(sliceStartIndex);
-      maFilterFull = sma50Full;
-    } else {
-      maLineSlice = sma200Full.slice(sliceStartIndex);
-      maFilterFull = sma200Full;
-    }
-
-    const indices = slice.map((_, i) => i);
-    const trend = utils.calculateRobustTrend(indices, slice.map(d => Math.log(d.close)));
-    const patterns = analysis.findPatterns(slice, configObj.pivotWin);
-    const vp = analysis.calculateVolumeProfile(slice, 30);
-
-    // Signal generation for backtest
-    const backtestSignals = [];
-    const chartSignals = [];
-    const startLook = 50;
-    
-    // Get timeframe-specific ADX threshold
-    const adxThreshold = configObj.adxThreshold || 20;
-
-    for (let i = startLook; i < data.length - 1; i++) {
-      const curr = macdFull[i];
-      const prev = macdFull[i - 1];
-      if (!curr || !prev) continue;
-
-      const close = data[i].close;
-      const open = data[i].open;
-      const trendFilter = maFilterFull[i];
-      if (trendFilter === null) continue;
-
-      const isBullishTrend = close > trendFilter;
-      const isBearishTrend = close < trendFilter;
-      const rsiVal = rsiFull[i];
-      const prevRsi = rsiFull[i - 1];
-      const adx = adxFull[i];
-      const isGreenCandle = close > open;
-      const isRedCandle = close < open;
-
-      // MACD trend signals - use timeframe-specific threshold
-      if (adx > adxThreshold) {
-        if (curr.histogram > 0 && prev.histogram <= 0 && isBullishTrend && rsiVal < 70 && isGreenCandle) {
-          backtestSignals.push({ type: 'buy', price: close, localIndex: i, label: 'Trend' });
-        } else if (curr.histogram < 0 && prev.histogram >= 0 && isBearishTrend && rsiVal > 30 && isRedCandle) {
-          backtestSignals.push({ type: 'sell', price: close, localIndex: i, label: 'Trend' });
-        }
-      }
-
-      // RSI dip/top signals
-      const longTermTrend = sma200Full[i];
-      if (longTermTrend !== null) {
-        const macroBull = close > longTermTrend;
-        if (rsiVal > 30 && prevRsi <= 30 && (timeframeName === 'short' || macroBull)) {
-          backtestSignals.push({ type: 'buy', price: close, localIndex: i, label: 'Dip' });
-        } else if (rsiVal < 70 && prevRsi >= 70 && (timeframeName === 'short' || !macroBull)) {
-          backtestSignals.push({ type: 'sell', price: close, localIndex: i, label: 'Top' });
-        }
-      }
-    }
-
-    backtestSignals.forEach(s => {
-      if (s.localIndex >= sliceStartIndex) {
-        chartSignals.push({ ...s, localIndex: s.localIndex - sliceStartIndex });
-      }
-    });
-
-    const sortedChartSignals = chartSignals.sort((a, b) => a.localIndex - b.localIndex);
-    const filteredChartSignals = [];
-    const minGap = timeframeName === 'short' ? 5 : 15;
-
-    for (const s of sortedChartSignals) {
-      const last = filteredChartSignals[filteredChartSignals.length - 1];
-      if (!last || (s.localIndex - last.localIndex) > minGap) {
-        filteredChartSignals.push(s);
-      }
-    }
-    patterns.signals = filteredChartSignals;
-
-    // Trend score calculation with timeframe-specific weights
-    const current = slice[slice.length - 1].close;
-    const trendSlopeAnnual = trend.slope * 365;
-    const trendDir = trendSlopeAnnual > 0.1 ? 'rising' : trendSlopeAnnual < -0.1 ? 'falling' : 'sideways';
-    
-    // Get weights for current timeframe
-    const weights = configObj.weights || { trend: 30, breakout: 20, rsi: 10, macd: 5, derivatives: 25 };
-
-    let score = trendDir === 'rising' ? weights.trend : trendDir === 'falling' ? -weights.trend : 0;
-
-    const mlLast = trend.slope * (slice.length - 1) + trend.intercept;
-    const trendStatus =
-      current > Math.exp(mlLast + 2.0 * trend.sigma) ? 'break_up' :
-      current < Math.exp(mlLast - 2.0 * trend.sigma) ? 'break_down' : 'inside';
-
-    if (trendStatus === 'break_up') score += weights.breakout;
-    else if (trendStatus === 'break_down') score -= weights.breakout;
-
-    // RSI contribution
-    if (rsi < 30) score += weights.rsi;
-    if (rsi > 70) score -= weights.rsi;
-    
-    // MACD momentum contribution
-    const lastMacd = macdSlice[macdSlice.length - 1];
-    const prevMacd = macdSlice[macdSlice.length - 2];
-    if (lastMacd && prevMacd && weights.macd) {
-      const histImproving = lastMacd.histogram > prevMacd.histogram;
-      const histPositive = lastMacd.histogram > 0;
-      if (histPositive && histImproving) score += weights.macd;
-      else if (!histPositive && !histImproving) score -= weights.macd;
-    }
-
-    // Derivatives overlays
-    let derivativesRisk = 'NONE';
-    let smartMoneyDelta = 0;
-    let derivativesSentiment = 'Neutral';
-
-    if (derivatives && derivatives.binanceTop && derivatives.binanceGlobal) {
-      smartMoneyDelta = (derivatives.binanceTop.positions.longPct || 0) -
-                        (derivatives.binanceGlobal.longPct || 0);
-
-      // Cap derivative contribution to weight
-      const derivCap = weights.derivatives;
-      
-      if (smartMoneyDelta > 0.05) {
-        score += Math.min(15, derivCap);
-        derivativesSentiment = 'Bullish Divergence';
-      } else if (smartMoneyDelta < -0.05) {
-        score -= Math.min(15, derivCap);
-        derivativesSentiment = 'Bearish Divergence';
-      }
-
-      if (derivatives.binanceGlobal.ratio > 2.5) {
-        score -= Math.min(20, derivCap);
-        derivativesRisk = 'LONG_CROWDED';
-        derivativesSentiment = 'Overcrowded Longs';
-      } else if (derivatives.binanceGlobal.ratio < 0.7) {
-        score += Math.min(20, derivCap);
-        derivativesRisk = 'SHORT_CROWDED';
-        derivativesSentiment = 'Overcrowded Shorts';
-      }
-    }
-
-    // Fib + regime
-    const fibSwing = analysis.findFibSwing(slice, patterns, trend);
-    const fibLevels = analysis.calculateFibLevels(fibSwing);
-    let fibPocket = null;
-    if (fibLevels.length) {
-      const golden = fibLevels.filter(f => f.ratio === 0.5 || f.ratio === 0.618);
-      if (golden.length) {
-        fibPocket = {
-          low: Math.min(...golden.map(g => g.price)),
-          high: Math.max(...golden.map(g => g.price))
-        };
-      }
-    }
-
-    let regime = 'RANGING';
-    if (adxVal > 25) regime = adxVal > 35 ? 'STRONG_TREND' : 'TRENDING';
-
-    // Funding / OI stats
-    const lastSlice = slice[slice.length - 1];
-
-    const fundingAll = data.map(d => d.fundingRate);
-    const fundingStats = utils.computeDistributionStats(fundingAll, lastSlice.fundingRate);
-    const fundingExtreme = utils.classifyFundingExtreme(fundingStats);
-
-    const oiChangesAll = data.map(d => d.oiChangePct);
-    const lastOiChange = lastSlice.oiChangePct;
-    const oiStats = utils.computeDistributionStats(oiChangesAll, lastOiChange);
-
-    let oiFlowLabel = 'Neutral';
-    if (slice.length > 1 && Number.isFinite(lastOiChange)) {
-      const prevClose = slice[slice.length - 2].close;
-      const priceChange = prevClose && Number.isFinite(prevClose)
-        ? (lastSlice.close - prevClose) / prevClose
-        : 0;
-      oiFlowLabel = utils.classifyOpenInterestFlow(priceChange, lastOiChange, oiStats);
-    }
-
-    // Build processed chart data
-    const processed = slice.map((d, i) => {
-      const ml = trend.slope * i + trend.intercept;
-      let resY = null;
-      let supY = null;
-
-      if (patterns.resLine && i >= patterns.resLine.p1.localIndex) {
-        const anchor = patterns.resLine.p1.base ?? patterns.resLine.p1.high;
-        resY = anchor + patterns.resLine.slope * (i - patterns.resLine.p1.localIndex);
-      }
-      if (patterns.supLine && i >= patterns.supLine.p1.localIndex) {
-        const anchor = patterns.supLine.p1.base ?? patterns.supLine.p1.low;
-        supY = anchor + patterns.supLine.slope * (i - patterns.supLine.p1.localIndex);
-      }
-
-      const sig = patterns.signals.find(s => s.localIndex === i);
-
-      return {
-        ...d,
-        trendUpper: Math.exp(ml + 2.0 * trend.sigma),
-        trendLower: Math.exp(ml - 2.0 * trend.sigma),
-        formationRes: resY,
-        formationSup: supY,
-        signalType: sig?.type,
-        macdHist: macdSlice[i]?.histogram,
-        macdSignal: macdSlice[i]?.signal,
-        macdLine: macdSlice[i]?.macd,
-        emaLine: maLineSlice[i]
-      };
-    });
-
-    const currentTrendFilter = maFilterFull[maFilterFull.length - 1];
-
-    let macdHist = 0;
-    let prevMacdHist = 0;
-    if (macdSlice.length >= 2) {
-      macdHist = macdSlice[macdSlice.length - 1]?.histogram ?? 0;
-      prevMacdHist = macdSlice[macdSlice.length - 2]?.histogram ?? 0;
-    }
-
-    const tradeSetups = analysis.calculateTradeSetups(
-      slice, current, patterns.supLevels, patterns.resLevels,
-      atrSlice[atrSlice.length - 1], score,
-      { hist: macdHist, prevHist: prevMacdHist },
-      regime, vp, derivatives, timeframeName, fundingRealTime,
-      patterns, currentTrendFilter
-    );
-
-    const backtestStats = analysis.runBacktest(data, backtestSignals, atrFull, configObj.days, regime);
-    const velocity = adxSlope > 0 ? 'Accelerating' : 'Decelerating';
-
-    // Calculate Delta trend (whale vs retail positioning trend)
-    let deltaTrend = 'stable';
-    if (derivatives && derivatives.binanceTop && derivatives.binanceGlobal) {
-      // Look at recent L/S ratio changes in slice data
-      const recentSlice = slice.slice(-14); // Last 14 days
-      const olderSlice = slice.slice(-28, -14); // Previous 14 days
-      
-      const recentGlobalData = recentSlice.filter(d => d.globalLsRatio != null && Number.isFinite(d.globalLsRatio));
-      const olderGlobalData = olderSlice.filter(d => d.globalLsRatio != null && Number.isFinite(d.globalLsRatio));
-      const recentTopData = recentSlice.filter(d => d.topLsRatio != null && Number.isFinite(d.topLsRatio));
-      const olderTopData = olderSlice.filter(d => d.topLsRatio != null && Number.isFinite(d.topLsRatio));
-      
-      // Only calculate if we have sufficient data (at least 5 data points in each period)
-      if (recentGlobalData.length >= 5 && olderGlobalData.length >= 5 && 
-          recentTopData.length >= 5 && olderTopData.length >= 5) {
-        
-        const avgRecentGlobal = recentGlobalData.reduce((sum, d) => sum + d.globalLsRatio, 0) / recentGlobalData.length;
-        const avgOlderGlobal = olderGlobalData.reduce((sum, d) => sum + d.globalLsRatio, 0) / olderGlobalData.length;
-        const avgRecentTop = recentTopData.reduce((sum, d) => sum + d.topLsRatio, 0) / recentTopData.length;
-        const avgOlderTop = olderTopData.reduce((sum, d) => sum + d.topLsRatio, 0) / olderTopData.length;
-        
-        const globalChange = avgRecentGlobal - avgOlderGlobal;
-        const topChange = avgRecentTop - avgOlderTop;
-        
-        // Delta trend: how is whale positioning changing vs retail?
-        const divergenceChange = topChange - globalChange;
-        
-        if (divergenceChange > 0.05) deltaTrend = 'whales accumulating';
-        else if (divergenceChange < -0.05) deltaTrend = 'whales distributing';
-        else if (topChange > 0.03) deltaTrend = 'whales adding longs';
-        else if (topChange < -0.03) deltaTrend = 'whales reducing longs';
-        else deltaTrend = 'stable';
-      }
-    }
-
-    return {
-      data: processed,
-      vp,
-      patterns,
-      current,
-      score: Math.max(-100, Math.min(100, score)),
-      trend: { dir: score > 0 ? 'rising' : 'falling' },
-      rsi,
-      regime,
-      adx: adxVal,
-      atrPct: atrSlice[atrSlice.length - 1] / current,
-      tradeSetups,
-      backtestStats,
-      fib: { swing: fibSwing, levels: fibLevels, goldenPocket: fibPocket },
-      smartSupports: patterns.supLevels.slice(0, 3).map(s => ({
-        ...s,
-        width: 1 + analysis.getVolumeStrength(s.price, vp) * 3
-      })),
-      smartResistances: patterns.resLevels.slice(0, 3).map(r => ({
-        ...r,
-        width: 1 + analysis.getVolumeStrength(r.price, vp) * 3
-      })),
-      derivatives,
-      derivativesRisk,
-      smartMoneyDelta,
-      derivativesSentiment,
-      deltaTrend,
-      velocity,
-      fundingStats,
-      fundingExtreme,
-      oiStats,
-      oiFlowLabel,
-      timeframeName
-    };
-  };
-
-  // ============================================
-  // MAIN APP COMPONENT
-  // ============================================
 
   const App = () => {
     const [timeframe, setTimeframe] = useState('medium');
+    const [chartType, setChartType] = useState('candles');
+    const [yScale, setYScale] = useState('linear');
+    const [derivMode, setDerivMode] = useState('funding');
+    const [hoverIndex, setHoverIndex] = useState(null);
+
+    const [layers, setLayers] = useState({
+      structure: true,
+      mas: true,
+      srFib: true,
+      aiChannel: true,
+      signals: true,
+      vpvr: true
+    });
+
     const [marketData, setMarketData] = useState(null);
+    const [dataSources, setDataSources] = useState(null);
     const [marketError, setMarketError] = useState(null);
     const [derivatives, setDerivatives] = useState(null);
     const [fundingRealTime, setFundingRealTime] = useState(null);
-    const [analysisResult, setAnalysisResult] = useState(null);
+    const [perpSnapshot, setPerpSnapshot] = useState(null);
+    const [isRefreshing, setIsRefreshing] = useState(false);
+    const [lastUpdated, setLastUpdated] = useState(null);
 
-    useEffect(() => {
-      const load = async () => {
-        const data = await api.fetchMarketData();
-        if (!data) setMarketError("Market data unavailable. API limits or connectivity issues.");
-        else setMarketData(data);
-      };
-      load();
+    const loadAllData = useCallback(async (isManual = false) => {
+      if (isManual) setIsRefreshing(true);
+      setMarketError(null);
 
-      const loadDerivatives = async () => {
-        try {
-          const [bGlobal, bTop, byb, rtFund] = await Promise.all([
-            api.fetchBinanceGlobal(),
-            api.fetchBinanceTop(),
-            api.fetchBybit(),
-            api.fetchRealTimeFunding()
-          ]);
-          if (bGlobal && bTop) setDerivatives({ binanceGlobal: bGlobal, binanceTop: bTop, bybit: byb });
-          if (rtFund) setFundingRealTime(rtFund);
-        } catch (e) { 
-          console.log("Derivatives fetch error", e); 
+      try {
+        // Fast direct-CORS feeds (Spot OHLCV, OKX Funding & OI, Deribit Perp, Fear & Greed, Google Trends)
+        const [marketRes, rtFund, perpSnap] = await Promise.all([
+          api.fetchMarketData(),
+          api.fetchRealTimeFunding(),
+          api.fetchPerpSnapshot()
+        ]);
+
+        if (!marketRes || !marketRes.data?.length) {
+          setMarketError('Market data unavailable. All spot OHLCV providers failed or rate-limited.');
+        } else {
+          setMarketData(marketRes.data);
+          setDataSources(marketRes.sources);
+          setLastUpdated(new Date());
         }
-      };
-      loadDerivatives();
-      const interval = setInterval(loadDerivatives, 60000);
-      return () => clearInterval(interval);
+
+        if (rtFund) setFundingRealTime(rtFund);
+        if (perpSnap) setPerpSnapshot(perpSnap);
+      } catch (e) {
+        console.error('[App] Data load error', e);
+        setMarketError('Unexpected error while fetching market datasets.');
+      } finally {
+        setIsRefreshing(false);
+      }
+
+      // Opportunistic non-blocking positioning enrichment (when regional endpoints permit)
+      Promise.all([
+        api.fetchBinanceGlobal(),
+        api.fetchBinanceTop(),
+        api.fetchBybit()
+      ]).then(([bGlobal, bTop, byb]) => {
+        if (bGlobal && bTop) {
+          setDerivatives({ binanceGlobal: bGlobal, binanceTop: bTop, bybit: byb });
+        }
+      }).catch(() => {});
     }, []);
 
     useEffect(() => {
-      if (!marketData) return;
-      const result = analyzeData(marketData, config.TIMEFRAMES[timeframe], derivatives, fundingRealTime, timeframe);
-      setAnalysisResult(result);
-    }, [marketData, timeframe, derivatives, fundingRealTime]);
+      loadAllData(false);
+
+      const refreshLivePerps = async () => {
+        try {
+          const [rtFund, perpSnap, bGlobal, bTop, byb] = await Promise.all([
+            api.fetchRealTimeFunding(),
+            api.fetchPerpSnapshot(),
+            api.fetchBinanceGlobal(),
+            api.fetchBinanceTop(),
+            api.fetchBybit()
+          ]);
+          if (rtFund) setFundingRealTime(rtFund);
+          if (perpSnap) setPerpSnapshot(perpSnap);
+          if (bGlobal && bTop) setDerivatives({ binanceGlobal: bGlobal, binanceTop: bTop, bybit: byb });
+        } catch (e) {
+          // silent background refresh
+        }
+      };
+
+      const interval = setInterval(refreshLivePerps, 60000);
+      return () => clearInterval(interval);
+    }, [loadAllData]);
+
+    // Analyze ALL THREE horizons simultaneously so Short / Medium / Long verdicts are always visible
+    const analyses = useMemo(() => {
+      if (!marketData || !marketData.length) return null;
+      const out = {};
+      config.TIMEFRAME_ORDER.forEach((key) => {
+        out[key] = analysis.analyzeTimeframe(
+          marketData,
+          config.TIMEFRAMES[key],
+          derivatives,
+          fundingRealTime,
+          perpSnapshot
+        );
+      });
+      return out;
+    }, [marketData, derivatives, fundingRealTime, perpSnapshot]);
+
+    const active = analyses ? analyses[timeframe] : null;
+
+    // Reset hover & default derivative pane mode cleanly when changing horizon
+    const handleSelectTimeframe = useCallback((tfKey) => {
+      setTimeframe(tfKey);
+      setHoverIndex(null);
+      if (analyses?.[tfKey]) {
+        if (tfKey === 'short' && analyses[tfKey].hasPositioningHistory) {
+          setDerivMode('positioning');
+        } else {
+          setDerivMode('funding');
+        }
+      }
+    }, [analyses]);
+
+    const toggleLayer = useCallback((layerKey) => {
+      setLayers((prev) => ({ ...prev, [layerKey]: !prev[layerKey] }));
+    }, []);
+
+    const handleChartMouseMove = useCallback((state) => {
+      if (state && typeof state.activeTooltipIndex === 'number' && state.activeTooltipIndex >= 0) {
+        setHoverIndex(state.activeTooltipIndex);
+      }
+    }, []);
+
+    const handleChartMouseLeave = useCallback(() => {
+      setHoverIndex(null);
+    }, []);
+
+    // Compute clean positive Y-axis bounds (safe for both Linear and Log scales)
+    const priceDomain = useMemo(() => {
+      if (!active || !active.data.length) return [1, 100000];
+      let minVal = Infinity;
+      let maxVal = -Infinity;
+
+      active.data.forEach((d) => {
+        if (Number.isFinite(d.low) && d.low > 0) minVal = Math.min(minVal, d.low);
+        if (Number.isFinite(d.high) && d.high > 0) maxVal = Math.max(maxVal, d.high);
+      });
+
+      if (!Number.isFinite(minVal) || !Number.isFinite(maxVal) || minVal <= 0) {
+        return [1, 100000];
+      }
+
+      const padLow = yScale === 'log' ? minVal * 0.90 : minVal * 0.94;
+      const padHigh = yScale === 'log' ? maxVal * 1.10 : maxVal * 1.06;
+      const roundStep = maxVal > 20000 ? 1000 : 500;
+      const domainMin = Math.max(100, Math.floor(padLow / roundStep) * roundStep);
+      const domainMax = Math.ceil(padHigh / roundStep) * roundStep;
+      return [domainMin, domainMax];
+    }, [active, yScale]);
+
+    // Shared explicit date ticks (inset slightly from edges so first/last date labels never clip)
+    const sharedXTicks = useMemo(() => {
+      if (!active || !active.data.length) return [];
+      const arr = active.data;
+      const n = arr.length;
+      const desired = 6;
+      const startIdx = Math.floor(n * 0.06);
+      const endIdx = Math.max(startIdx, Math.floor(n * 0.94));
+      const ticks = [];
+      for (let i = 0; i < desired; i++) {
+        const idx = Math.min(n - 1, Math.round(startIdx + (i * (endIdx - startIdx)) / (desired - 1)));
+        const d = arr[idx]?.date;
+        if (d && !ticks.includes(d)) ticks.push(d);
+      }
+      return ticks;
+    }, [active]);
 
     if (marketError) {
       return (
-        <div className="p-10 flex justify-center text-red-400 flex-col items-center gap-2">
-          <AlertTriangle/>
-          <div className="text-sm">{marketError}</div>
+        <div className="state-screen">
+          <div className="state-card">
+            <icons.Alert size={28} />
+            <h2>Market Feed Interrupted</h2>
+            <p>{marketError}</p>
+            <button type="button" className="btn-retry" onClick={() => loadAllData(true)}>
+              Retry Connection
+            </button>
+          </div>
         </div>
       );
     }
 
-    if (!analysisResult) {
+    if (!active) {
       return (
-        <div className="p-10 flex justify-center text-slate-400">
-          <RefreshCw className="animate-spin"/>
+        <div className="state-screen">
+          <div className="state-card">
+            <div className="spinner" aria-hidden="true" />
+            <h2>BTC / USD Research Desk</h2>
+            <p>Calibrating classical structure, log-regression channels, and multi-horizon signals…</p>
+          </div>
         </div>
       );
     }
 
-    const {
-      current, score, tradeSetups, backtestStats, trend, regime, adx,
-      derivativesRisk, smartMoneyDelta, derivativesSentiment, deltaTrend, velocity,
-      fundingStats, fundingExtreme, oiStats, oiFlowLabel, timeframeName: currentTimeframe,
-    } = analysisResult;
+    const chartData = active.data;
+    const lastBar = chartData[chartData.length - 1];
+    const displayBar = (hoverIndex !== null && chartData[hoverIndex]) ? chartData[hoverIndex] : lastBar;
+    const barChg = displayBar.open > 0 ? (displayBar.close - displayBar.open) / displayBar.open : 0;
+    const isBarUp = displayBar.close >= displayBar.open;
 
-    const lastRow = analysisResult.data[analysisResult.data.length - 1] || {};
-    const lastFgZ = lastRow.fearGreedZ;
-    const lastGtZ = lastRow.gtCompositeZ;
+    // 24h spot metrics from latest daily bar
+    const spotUp = active.change24hPct >= 0;
+    const histBarSize = chartData.length > 600 ? 1.5 : chartData.length > 200 ? 2.5 : 5;
+
+    // RSI status badge
+    const curRsi = displayBar.rsi;
+    const rsiStatus = curRsi >= 70
+      ? { text: 'Overbought', cls: 'bear' }
+      : curRsi <= 30
+        ? { text: 'Oversold', cls: 'bull' }
+        : { text: 'Neutral', cls: '' };
+
+    // MACD status badge
+    const curMacdHist = displayBar.macdHist;
+    const macdStatus = curMacdHist > 0
+      ? { text: 'Bullish Impulse', cls: 'bull' }
+      : curMacdHist < 0
+        ? { text: 'Bearish Impulse', cls: 'bear' }
+        : { text: 'Flat', cls: '' };
+
+    // Sentiment Z status badge
+    const curFgZ = displayBar.fearGreedZ;
+    const sentStatus = Number.isFinite(curFgZ)
+      ? (curFgZ <= -1.5
+          ? { text: 'Capitulation Zone', cls: 'bull' }
+          : curFgZ >= 1.5
+            ? { text: 'Euphoria Zone', cls: 'bear' }
+            : { text: displayBar.fearGreedClass || 'Balanced', cls: '' })
+      : { text: 'No Series', cls: '' };
+
+    const showPositioning = derivMode === 'positioning' && active.hasPositioningHistory;
+
+    const layerDefs = [
+      { key: 'structure', label: 'Trendlines & Dow', color: '#1e4b8f' },
+      { key: 'mas',       label: 'MAs (9/50/200)',   color: '#a86408' },
+      { key: 'srFib',     label: 'S/R & Fib',        color: '#0d7a59' },
+      { key: 'aiChannel', label: 'AI ±2σ Channel',   color: '#0f627a' },
+      { key: 'signals',   label: 'Signals & Plan',   color: '#c23531' },
+      { key: 'vpvr',      label: 'Volume Profile',   color: '#4a535e' }
+    ];
+
+    // Custom right Y-axis tick highlighter for near S/R prices
+    const renderPriceTick = ({ x, y, payload }) => {
+      const val = payload.value;
+      const isNearRes = layers.srFib && active.smartResistances.some(r => Math.abs(r.price - val) / val < 0.018);
+      const isNearSup = layers.srFib && active.smartSupports.some(s => Math.abs(s.price - val) / val < 0.018);
+      return (
+        <text
+          x={x + 6}
+          y={y}
+          dy={3.5}
+          textAnchor="start"
+          fontSize={10}
+          fontFamily="IBM Plex Mono, monospace"
+          fontWeight={isNearRes || isNearSup ? '700' : '500'}
+          fill={isNearRes ? '#c23531' : isNearSup ? '#0d7a59' : '#79828d'}
+        >
+          ${Number(val).toLocaleString()}
+        </text>
+      );
+    };
+
+    const renderMainOverlay = (chartProps) => (
+      <MainChartOverlay
+        {...chartProps}
+        data={chartData}
+        chartType={chartType}
+        layers={layers}
+        vp={active.vp}
+        vpStats={active.vpStats}
+        tradeSetups={active.tradeSetups}
+        formation={active.formation}
+        patterns={active.patterns}
+        smartSupports={active.smartSupports}
+        smartResistances={active.smartResistances}
+        fib={active.fib}
+        score={active.score}
+      />
+    );
+
+    const feedLabel = dataSources
+      ? `${dataSources.spot} · ${dataSources.funding} · ${dataSources.sentiment}`
+      : 'Live Market Feeds';
 
     return (
-      <div className="max-w-6xl mx-auto bg-slate-50 p-6 font-sans text-slate-900">
-        {/* HEADER */}
-        <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-6 border-b border-slate-200 pb-4 gap-4">
-          <div>
-            <h1 className="text-3xl font-black flex items-center gap-3 text-slate-800 tracking-tight">
-              <Activity className="text-indigo-600 w-8 h-8" /> Bitcoin AI Analyst
+      <div className="app-shell">
+        {/* MASTHEAD */}
+        <header className="masthead">
+          <div className="brand-block">
+            <h1 className="brand-title">
+              <span className="brand-mark">
+                <icons.Candles size={15} />
+              </span>
+              BTC / USD
             </h1>
-            <div className="flex flex-wrap gap-2 text-[10px] uppercase font-bold tracking-wider text-slate-500 mt-2 items-center">
-              {derivativesSentiment && (
-                <StatusChip
-                  icon={Users}
-                  value={derivativesSentiment}
-                  variant={derivativesSentiment.includes('Bullish') ? 'bullish' : 
-                          derivativesSentiment.includes('Bearish') || derivativesSentiment.includes('Overcrowded') ? 'bearish' : 'default'}
-                />
-              )}
-              
-              {Number.isFinite(smartMoneyDelta) && (
-                <span className="px-2 py-1 rounded flex items-center gap-1 bg-white border border-slate-200 text-slate-700">
-                  <Target className="w-3 h-3" />
-                  Delta: <span className={smartMoneyDelta > 0 ? 'text-emerald-600' : 'text-rose-600'}>
-                    {(smartMoneyDelta * 100).toFixed(1)}%
-                  </span>
-                  <span className="normal-case">
-                    ({smartMoneyDelta > 0 ? 'Whales Long' : 'Whales Short'}{deltaTrend && deltaTrend !== 'stable' ? ` • ${deltaTrend}` : ''})
-                  </span>
-                </span>
-              )}
+            <span className="brand-subtitle">Classical Charting × Quantitative AI Desk</span>
+          </div>
 
-              <StatusChip
-                icon={Gauge}
-                value={regime.replace('_', ' ')}
-                variant={regime === 'STRONG_TREND' ? 'info' : 'default'}
-              />
-
-              <span className="bg-white border border-slate-200 px-2 py-1 rounded flex items-center gap-1">
-                <Zap className="w-3 h-3" /> ADX {adx.toFixed(0)}
+          <div className="ticker-cluster">
+            <div className="spot-readout">
+              <span className="spot-price">{utils.formatPrice(active.current)}</span>
+              <span className={`spot-delta ${spotUp ? 'up' : 'down'}`}>
+                {utils.formatSignedPct(active.change24hPct, 2)}
               </span>
+            </div>
 
-              <span className={`border px-2 py-1 rounded flex items-center gap-1 ${
-                velocity === 'Accelerating'
-                  ? 'bg-green-50 text-green-700 border-green-100'
-                  : 'bg-slate-50 text-slate-500 border-slate-100'
-              }`}>
-                <Timer className="w-3 h-3" /> {velocity}
-              </span>
-
-              {fundingRealTime && (
-                <StatusChip
-                  icon={Percent}
-                  value={utils.formatPercent(fundingRealTime.rate)}
-                  label="Funding"
-                  variant={fundingRealTime.rate > 0.0005 ? 'bearish' : fundingRealTime.rate < 0 ? 'bullish' : 'default'}
-                />
-              )}
-
-              {fundingStats && fundingExtreme && (
-                <span className={`px-2 py-1 rounded flex items-center gap-1 ${
-                  fundingExtreme.side === 'long' ? 'bg-rose-100 text-rose-700' :
-                  fundingExtreme.side === 'short' ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-600'
-                }`}>
-                  <Percent className="w-3 h-3" />
-                  <span className="uppercase text-[9px] tracking-widest">Hist Funding</span>
-                  <span className="font-mono">{fundingStats.percentile.toFixed(0)}th</span>
-                  <span className="normal-case">{fundingExtreme.label}</span>
+            <div className="masthead-stats">
+              <div className="mh-stat">
+                <span className="mh-stat-label">Day Range</span>
+                <span className="mh-stat-val">
+                  {utils.formatPrice(lastBar.low)} – {utils.formatPrice(lastBar.high)}
                 </span>
-              )}
-
-              {Number.isFinite(lastFgZ) && (
-                <span className="px-2 py-1 rounded flex items-center gap-1 bg-slate-100 text-slate-700">
-                  <BrainCircuit className="w-3 h-3" />
-                  <span className="uppercase text-[9px] tracking-widest">F&amp;G Z</span>
-                  <span className="font-mono">{lastFgZ.toFixed(2)}</span>
-                </span>
-              )}
-
-              {Number.isFinite(lastGtZ) && (
-                <span className="px-2 py-1 rounded flex items-center gap-1 bg-slate-100 text-slate-700">
-                  <Activity className="w-3 h-3" />
-                  <span className="uppercase text-[9px] tracking-widest">GT Z</span>
-                  <span className="font-mono">{lastGtZ.toFixed(2)}</span>
-                </span>
-              )}
-
-              {oiStats && oiFlowLabel && (
-                <span className={`px-2 py-1 rounded flex items-center gap-1 ${
-                  oiFlowLabel.includes('Short Squeeze') || oiFlowLabel.includes('New Longs') || oiFlowLabel.includes('Long Build')
-                    ? 'bg-emerald-100 text-emerald-700'
-                    : oiFlowLabel.includes('Aggressive Shorting') || oiFlowLabel.includes('Liquidation')
-                      ? 'bg-rose-100 text-rose-700'
-                      : 'bg-slate-100 text-slate-600'
-                }`}>
-                  <DollarSign className="w-3 h-3" />
-                  <span className="uppercase text-[9px] tracking-widest">OI Flow</span>
-                  <span className="normal-case">{oiFlowLabel}</span>
-                </span>
-              )}
-
-              {analysisResult.derivatives && (
-                <span className="px-2 py-1 rounded flex items-center gap-1 bg-slate-100 text-slate-700">
-                  <Users className="w-3 h-3" />
-                  L/S {analysisResult.derivatives.binanceGlobal?.ratio
-                    ? `${analysisResult.derivatives.binanceGlobal.ratio.toFixed(2)}x`
-                    : '–'}
-                </span>
-              )}
+              </div>
+              <div className="mh-stat">
+                <span className="mh-stat-label">24h Spot Vol</span>
+                <span className="mh-stat-val">{utils.formatCompactUsd(lastBar.volume)}</span>
+              </div>
+              <div className="mh-stat">
+                <span className="mh-stat-label">ATR (14)</span>
+                <span className="mh-stat-val">{(active.atrPct * 100).toFixed(2)}%</span>
+              </div>
             </div>
           </div>
-          <TimeframeSelector timeframe={timeframe} onChange={setTimeframe} />
-        </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* LEFT COL: CHART */}
-          <div className="lg:col-span-2 border border-slate-200 bg-white rounded-xl shadow-sm overflow-hidden flex flex-col">
-            <div className="h-[450px] w-full pt-4 relative flex-grow">
-              <ResponsiveContainer>
-                <ComposedChart
-                  data={analysisResult.data}
-                  syncId="btc-sync"
-                  margin={{ top: 20, right: 10, left: 0, bottom: 0 }}
-                >
-                  <CartesianGrid strokeDasharray="3 3" vertical={true} stroke="#f1f5f9" />
-                  <XAxis
-                    dataKey="date"
-                    tick={{ fontSize: 10, fill: '#94a3b8' }}
-                    minTickGap={50}
-                    tickLine={false}
-                    axisLine={false}
-                  />
-                  <YAxis
-                    domain={[
-                      (dataMin) => Math.floor(dataMin * 0.95 / 1000) * 1000,
-                      (dataMax) => Math.ceil(dataMax * 1.05 / 1000) * 1000
-                    ]}
-                    orientation="right"
-                    width={55}
-                    tick={({ x, y, payload }) => {
-                      // Check if this tick is near a support/resistance level
-                      const val = payload.value;
-                      const isNearRes = analysisResult.smartResistances.some(r => Math.abs(r.price - val) / val < 0.02);
-                      const isNearSup = analysisResult.smartSupports.some(s => Math.abs(s.price - val) / val < 0.02);
-                      
-                      return (
-                        <text
-                          x={x}
-                          y={y}
-                          dy={4}
-                          textAnchor="start"
-                          fontSize={isNearRes || isNearSup ? 11 : 10}
-                          fontWeight={isNearRes || isNearSup ? '700' : '500'}
-                          fill={isNearRes ? '#ef4444' : isNearSup ? '#22c55e' : '#64748b'}
-                        >
-                          {Number(val).toLocaleString()}
-                        </text>
-                      );
-                    }}
-                    axisLine={false}
-                    tickLine={false}
-                  />
-                  <Tooltip
-                    content={<MainChartTooltip />}
-                    cursor={{ stroke: '#e2e8f0', strokeWidth: 1 }}
-                  />
-                  
-                  {analysisResult.fib?.goldenPocket && (
-                    <ReferenceArea
-                      y1={analysisResult.fib.goldenPocket.low}
-                      y2={analysisResult.fib.goldenPocket.high}
-                      stroke="none"
-                      fill="#f59e0b"
-                      fillOpacity={0.05}
-                    />
-                  )}
+          <div className="masthead-actions">
+            <span className="feed-meta" title={feedLabel}>
+              {lastUpdated ? `Updated ${lastUpdated.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : feedLabel}
+            </span>
+            <button
+              id="btn-refresh-data"
+              type="button"
+              className="btn-icon"
+              onClick={() => loadAllData(true)}
+              disabled={isRefreshing}
+            >
+              <icons.Refresh size={13} className={isRefreshing ? 'spin-icon' : ''} />
+              {isRefreshing ? 'Refreshing' : 'Refresh'}
+            </button>
+          </div>
+        </header>
 
-                  <Line type="monotone" dataKey="trendUpper" stroke="#94a3b8" strokeWidth={2} dot={false} strokeDasharray="4 4" strokeOpacity={0.5} />
-                  <Line type="monotone" dataKey="trendLower" stroke="#94a3b8" strokeWidth={2} dot={false} strokeDasharray="4 4" strokeOpacity={0.5} />
-                  <Line type="linear" dataKey="formationRes" stroke="#3b82f6" strokeWidth={2} dot={false} connectNulls strokeOpacity={0.8} />
-                  <Line type="linear" dataKey="formationSup" stroke="#3b82f6" strokeWidth={2} dot={false} connectNulls strokeOpacity={0.8} />
-                  <Line type="monotone" dataKey="close" stroke="#1e293b" strokeWidth={1.5} dot={false} activeDot={{ r: 6 }} />
-                  
-                  {/* Signals */}
-                  <Line
-                    type="monotone"
-                    dataKey="close"
-                    stroke="none"
-                    dot={(props) => {
-                      const { cx, cy, payload } = props;
-                      if (!payload || !payload.signalType) return null;
-                      const uniqueKey = `sig-${payload.date}`;
-                      const color = payload.signalType === 'buy' ? '#22c55e' : '#ef4444';
-                      return (
-                        <g key={uniqueKey} transform={`translate(${cx},${cy})`}>
-                          {payload.signalType === 'buy' ? (
-                            <ArrowUp className="w-5 h-5 -ml-2.5" stroke={color} strokeWidth={3} y={12} />
-                          ) : (
-                            <ArrowDown className="w-5 h-5 -ml-2.5" stroke={color} strokeWidth={3} y={-28} />
-                          )}
-                        </g>
-                      );
-                    }}
-                    activeDot={false}
-                  />
+        {/* MULTI-TIMEFRAME VERDICT STRIP (SHORT / MEDIUM / LONG — BUY / SELL / HOLD) */}
+        <MultiTimeframeStrip
+          analyses={analyses}
+          activeTimeframe={timeframe}
+          onSelect={handleSelectTimeframe}
+        />
 
-                  {/* Pivot Dots */}
-                  <Line
-                    type="monotone"
-                    dataKey="close"
-                    stroke="none"
-                    dot={(props) => {
-                      const { cx, cy, payload, key } = props;
-                      if (!payload || !payload.date || !Number.isFinite(cx) || !Number.isFinite(cy)) return null;
+        {/* MAIN WORKSPACE: ALIGNED CHART STACK + DUAL-LENS RESEARCH RAIL */}
+        <main className="workspace-grid">
+          <section className="chart-stack-frame" aria-label="Technical Analysis Chart and Aligned Signal Sub-Panes">
+            {/* CHART TOOLBAR */}
+            <div className="chart-toolbar">
+              <div className="chart-toolbar-left">
+                <span className="chart-title">
+                  {active.tfConfig.label} Daily ({active.tfConfig.days}D)
+                </span>
+                <span className="formation-tag">{active.formation.name}</span>
+                <span className="regime-tag">
+                  {active.regime.replace('_', ' ')} · {active.velocity}
+                </span>
+              </div>
 
-                      const isH = analysisResult.patterns.majorHighs.some(h => h.date === payload.date);
-                      const isL = analysisResult.patterns.majorLows.some(l => l.date === payload.date);
+              <div className="chart-toolbar-controls">
+                <div className="segmented" role="group" aria-label="Chart Series Type">
+                  <button
+                    id="btn-series-candles"
+                    type="button"
+                    className={chartType === 'candles' ? 'active' : ''}
+                    onClick={() => setChartType('candles')}
+                  >
+                    Candles
+                  </button>
+                  <button
+                    id="btn-series-line"
+                    type="button"
+                    className={chartType === 'line' ? 'active' : ''}
+                    onClick={() => setChartType('line')}
+                  >
+                    Line
+                  </button>
+                </div>
 
-                      if (isH) {
-                        return <circle key={key} cx={cx} cy={cy} r={4} stroke="#ef4444" strokeWidth={2} fill="white" />;
-                      }
-                      if (isL) {
-                        return <circle key={key} cx={cx} cy={cy} r={4} stroke="#22c55e" strokeWidth={2} fill="white" />;
-                      }
-                      return null;
-                    }}
-                    activeDot={false}
-                  />
-
-                  <Line type="monotone" dataKey="emaLine" stroke="#8b5cf6" strokeWidth={1.5} dot={false} strokeDasharray="2 2" />
-
-                  {analysisResult.smartSupports.map((s, i) => (
-                    <ReferenceLine key={`s-${i}`} y={s.price} stroke="#22c55e" strokeDasharray="3 3" strokeWidth={1} strokeOpacity={0.5}>
-                      <Label value={`${s.price}`} position="insideLeft" fill="#22c55e" fontSize={9} fontWeight="bold" dy={10} />
-                    </ReferenceLine>
-                  ))}
-                  {analysisResult.smartResistances.map((r, i) => (
-                    <ReferenceLine key={`r-${i}`} y={r.price} stroke="#ef4444" strokeDasharray="3 3" strokeWidth={1} strokeOpacity={0.5}>
-                      <Label value={`${r.price}`} position="insideLeft" fill="#ef4444" fontSize={9} fontWeight="bold" dy={-10} />
-                    </ReferenceLine>
-                  ))}
-                </ComposedChart>
-              </ResponsiveContainer>
+                <div className="segmented" role="group" aria-label="Price Scale">
+                  <button
+                    id="btn-scale-linear"
+                    type="button"
+                    className={yScale === 'linear' ? 'active' : ''}
+                    onClick={() => setYScale('linear')}
+                  >
+                    Linear
+                  </button>
+                  <button
+                    id="btn-scale-log"
+                    type="button"
+                    className={yScale === 'log' ? 'active' : ''}
+                    onClick={() => setYScale('log')}
+                  >
+                    Log
+                  </button>
+                </div>
+              </div>
             </div>
 
-            {/* SUB-STRIP CHARTS */}
-            <div className="h-60 w-full border-t border-slate-100 bg-slate-50/50 pt-2 flex flex-col gap-2">
-              {/* MACD */}
-              <div className="h-1/3 w-full">
-                <ResponsiveContainer>
-                  <ComposedChart data={analysisResult.data} syncId="btc-sync" margin={{ top: 0, right: 10, left: 0, bottom: 0 }}>
-                    <XAxis dataKey="date" hide />
-                    <YAxis yAxisId="macd" orientation="right" width={55} axisLine={false} tickLine={false} tick={{ fontSize: 8, fill: '#64748b' }} domain={['auto', 'auto']} tickFormatter={(v) => v >= 1000 || v <= -1000 ? `${(v/1000).toFixed(1)}k` : v.toFixed(0)} />
-                    <Bar yAxisId="macd" dataKey="macdHist" barSize={2}>
-                      {analysisResult.data.map((entry, index) => (
-                        <Cell key={`macd-cell-${index}`} fill={entry.macdHist > 0 ? '#22c55e' : '#ef4444'} fillOpacity={0.6} />
+            {/* TA MARKUP LAYER CONTROLS */}
+            <div className="ta-layer-bar">
+              <div className="ta-toggles">
+                <span className="ta-toggle-label">TA Markup</span>
+                {layerDefs.map((l) => (
+                  <button
+                    key={l.key}
+                    id={`toggle-layer-${l.key}`}
+                    type="button"
+                    className={`layer-chip ${layers[l.key] ? 'on' : ''}`}
+                    onClick={() => toggleLayer(l.key)}
+                    aria-pressed={layers[l.key]}
+                  >
+                    <span className="chip-swatch" style={{ background: l.color }} />
+                    {l.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* LIVE SYNCHRONIZED OHLCV + MA LEGEND BAR */}
+            <div className="ohlc-readout-bar">
+              <div className="ohlc-items">
+                <span className="ohlc-date">{displayBar.date}</span>
+                <span className="ohlc-kv">O<strong>{utils.formatPrice(displayBar.open)}</strong></span>
+                <span className="ohlc-kv">H<strong>{utils.formatPrice(displayBar.high)}</strong></span>
+                <span className="ohlc-kv">L<strong>{utils.formatPrice(displayBar.low)}</strong></span>
+                <span className={`ohlc-kv ${isBarUp ? 'up' : 'down'}`}>
+                  C<strong>{utils.formatPrice(displayBar.close)}</strong>
+                </span>
+                <span className={`ohlc-kv ${isBarUp ? 'up' : 'down'}`}>
+                  <strong>{utils.formatSignedPct(barChg, 2)}</strong>
+                </span>
+                <span className="ohlc-kv">Vol<strong>{utils.formatCompactUsd(displayBar.volume)}</strong></span>
+              </div>
+
+              <div className="ma-legend">
+                {layers.mas && (
+                  <>
+                    <span className="ma-legend-item">
+                      <span className="legend-line" style={{ background: '#b45309' }} />
+                      9E {utils.formatPrice(displayBar.ema9)}
+                    </span>
+                    <span className="ma-legend-item">
+                      <span className="legend-line" style={{ background: '#1e4b8f' }} />
+                      50S {utils.formatPrice(displayBar.sma50)}
+                    </span>
+                    <span className="ma-legend-item">
+                      <span className="legend-line" style={{ background: '#14171a' }} />
+                      200S {utils.formatPrice(displayBar.sma200)}
+                    </span>
+                  </>
+                )}
+                {layers.aiChannel && Number.isFinite(displayBar.trendMid) && (
+                  <span className="ma-legend-item">
+                    <span className="legend-line dashed" style={{ color: '#0f627a' }} />
+                    AI Reg {utils.formatPrice(displayBar.trendMid)}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* PANE 1: MAIN PRICE & CLASSICAL + AI TA MARKUP CHART */}
+            <div className="chart-pane" id="pane-main-price">
+              <div className="pane-body-main">
+                <ResponsiveContainer width="100%" height="100%">
+                  <ComposedChart
+                    data={chartData}
+                    syncId="btc-sync"
+                    margin={CHART_GEOMETRY.MARGIN_MAIN}
+                    onMouseMove={handleChartMouseMove}
+                    onMouseLeave={handleChartMouseLeave}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" vertical={true} stroke="#efede6" />
+                    <XAxis dataKey="date" ticks={sharedXTicks} interval={0} hide padding={{ left: 0, right: 0 }} />
+                    <YAxis
+                      yAxisId="vol"
+                      orientation="left"
+                      hide
+                      domain={[0, (dataMax) => (dataMax || 1) * 5.2]}
+                    />
+                    <YAxis
+                      yAxisId="price"
+                      orientation="right"
+                      width={CHART_GEOMETRY.Y_AXIS_WIDTH}
+                      scale={yScale}
+                      domain={priceDomain}
+                      allowDataOverflow={true}
+                      tick={renderPriceTick}
+                      axisLine={{ stroke: '#ece9e1' }}
+                      tickLine={false}
+                    />
+                    <Tooltip
+                      content={<MainChartTooltip />}
+                      cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }}
+                    />
+
+                    {/* Fibonacci Golden Pocket (0.500 - 0.618) + Retracement Guide Lines (labels rendered collision-free in overlay) */}
+                    {layers.srFib && active.fib?.goldenPocket && (
+                      <ReferenceArea
+                        yAxisId="price"
+                        y1={active.fib.goldenPocket.low}
+                        y2={active.fib.goldenPocket.high}
+                        stroke="none"
+                        fill="#a86408"
+                        fillOpacity={0.075}
+                      />
+                    )}
+                    {layers.srFib && active.fib?.levels?.map((f) => (
+                      <ReferenceLine
+                        key={`fib-${f.ratio}`}
+                        yAxisId="price"
+                        y={f.price}
+                        stroke="#a86408"
+                        strokeDasharray="2 4"
+                        strokeWidth={1}
+                        strokeOpacity={0.5}
+                      />
+                    ))}
+
+                    {/* Horizontal Classical S/R Cluster Lines */}
+                    {layers.srFib && active.smartSupports.map((s, i) => (
+                      <ReferenceLine
+                        key={`sup-${i}`}
+                        yAxisId="price"
+                        y={s.price}
+                        stroke="#0d7a59"
+                        strokeDasharray="4 3"
+                        strokeWidth={1}
+                        strokeOpacity={0.55}
+                      />
+                    ))}
+                    {layers.srFib && active.smartResistances.map((r, i) => (
+                      <ReferenceLine
+                        key={`res-${i}`}
+                        yAxisId="price"
+                        y={r.price}
+                        stroke="#c23531"
+                        strokeDasharray="4 3"
+                        strokeWidth={1}
+                        strokeOpacity={0.55}
+                      />
+                    ))}
+
+                    {/* Volume Histogram along bottom 18% of main chart (also locks Band X-Scale) */}
+                    <Bar
+                      yAxisId="vol"
+                      dataKey="volume"
+                      barSize={histBarSize}
+                      isAnimationActive={false}
+                    >
+                      {chartData.map((entry, idx) => (
+                        <Cell
+                          key={`v-${idx}`}
+                          fill={entry.close >= entry.open ? '#0d7a59' : '#c23531'}
+                          fillOpacity={0.18}
+                        />
                       ))}
                     </Bar>
-                    <Line yAxisId="macd" type="monotone" dataKey="macdLine" stroke="#3b82f6" strokeWidth={1} dot={false} />
-                    <Line yAxisId="macd" type="monotone" dataKey="macdSignal" stroke="#f59e0b" strokeWidth={1} dot={false} />
-                    <Tooltip
-                      cursor={{ stroke: '#e2e8f0', strokeWidth: 1 }}
-                      labelFormatter={() => ''}
-                      contentStyle={{
-                        background: 'rgba(15,23,42,0.9)',
-                        borderRadius: 8,
-                        border: '1px solid rgba(148,163,184,0.6)',
-                        fontSize: '10px',
-                        color: '#e2e8f0',
-                      }}
-                      formatter={(value, name) => {
-                        if (typeof value !== 'number' || !Number.isFinite(value)) return [value, name];
-                        const v = value.toFixed(2);
-                        if (name === 'macdHist') return [v, 'Hist'];
-                        if (name === 'macdLine') return [v, 'MACD'];
-                        if (name === 'macdSignal') return [v, 'Signal'];
-                        return [v, name];
-                      }}
+
+                    {/* Custom SVG Layer: AI Envelope, VPVR + POC, OHLC Candles, Collision-Free S/R & Fib Pills, Dow Pivots, SVG Buy/Sell Arrows, Trade Plan */}
+                    <Customized component={renderMainOverlay} />
+
+                    {/* AI Robust Log-Linear Regression ±2σ Channel Lines */}
+                    {layers.aiChannel && (
+                      <>
+                        <Line
+                          yAxisId="price"
+                          type="monotone"
+                          dataKey="trendUpper"
+                          stroke="#0f627a"
+                          strokeWidth={1.15}
+                          dot={false}
+                          strokeDasharray="4 4"
+                          strokeOpacity={0.65}
+                          isAnimationActive={false}
+                        />
+                        <Line
+                          yAxisId="price"
+                          type="monotone"
+                          dataKey="trendMid"
+                          stroke="#0f627a"
+                          strokeWidth={1.1}
+                          dot={false}
+                          strokeDasharray="2 4"
+                          strokeOpacity={0.5}
+                          isAnimationActive={false}
+                        />
+                        <Line
+                          yAxisId="price"
+                          type="monotone"
+                          dataKey="trendLower"
+                          stroke="#0f627a"
+                          strokeWidth={1.15}
+                          dot={false}
+                          strokeDasharray="4 4"
+                          strokeOpacity={0.65}
+                          isAnimationActive={false}
+                        />
+                      </>
+                    )}
+
+                    {/* Classical Multi-Touch Resistance & Support Trendlines */}
+                    {layers.structure && (
+                      <>
+                        <Line
+                          yAxisId="price"
+                          type="linear"
+                          dataKey="formationRes"
+                          stroke="#c23531"
+                          strokeWidth={1.8}
+                          dot={false}
+                          connectNulls
+                          strokeOpacity={0.88}
+                          isAnimationActive={false}
+                        />
+                        <Line
+                          yAxisId="price"
+                          type="linear"
+                          dataKey="formationSup"
+                          stroke="#0d7a59"
+                          strokeWidth={1.8}
+                          dot={false}
+                          connectNulls
+                          strokeOpacity={0.88}
+                          isAnimationActive={false}
+                        />
+                      </>
+                    )}
+
+                    {/* Classical Moving Averages (9 EMA, 50 SMA, 200 SMA) */}
+                    {layers.mas && (
+                      <>
+                        <Line
+                          yAxisId="price"
+                          type="monotone"
+                          dataKey="ema9"
+                          stroke="#b45309"
+                          strokeWidth={1.15}
+                          dot={false}
+                          connectNulls
+                          strokeOpacity={0.85}
+                          isAnimationActive={false}
+                        />
+                        <Line
+                          yAxisId="price"
+                          type="monotone"
+                          dataKey="sma50"
+                          stroke="#1e4b8f"
+                          strokeWidth={1.4}
+                          dot={false}
+                          connectNulls
+                          strokeOpacity={0.88}
+                          isAnimationActive={false}
+                        />
+                        <Line
+                          yAxisId="price"
+                          type="monotone"
+                          dataKey="sma200"
+                          stroke="#14171a"
+                          strokeWidth={1.55}
+                          dot={false}
+                          connectNulls
+                          strokeOpacity={0.8}
+                          isAnimationActive={false}
+                        />
+                      </>
+                    )}
+
+                    {/* Close Price Line (Visible in Line mode, transparent anchor in Candles mode for active hover dot) */}
+                    <Line
+                      yAxisId="price"
+                      type="monotone"
+                      dataKey="close"
+                      stroke={chartType === 'line' ? '#14171a' : 'transparent'}
+                      strokeWidth={1.7}
+                      dot={false}
+                      activeDot={{ r: 3.5, fill: '#14171a', stroke: '#ffffff', strokeWidth: 1.5 }}
+                      isAnimationActive={false}
                     />
                   </ComposedChart>
                 </ResponsiveContainer>
               </div>
+            </div>
 
-              {/* Funding (Medium/Long) OR OI + L/S (Short) */}
-              <div className="h-1/3 w-full">
-                <ResponsiveContainer>
-                  {currentTimeframe === 'short' ? (
-                    // SHORT: Show OI, Global L/S, Whales L/S
-                    <ComposedChart data={analysisResult.data} syncId="btc-sync" margin={{ top: 0, right: 10, left: 0, bottom: 0 }}>
-                      <XAxis dataKey="date" hide />
-                      <YAxis yAxisId="oi" orientation="right" width={0} hide domain={['auto', 'auto']} />
-                      <YAxis yAxisId="ratio" orientation="right" width={50} axisLine={false} tickLine={false} tick={{ fontSize: 8, fill: '#64748b' }} domain={[0, 'auto']} tickFormatter={(v) => `${v.toFixed(1)}x`} />
-                      <Tooltip
-                        cursor={{ stroke: '#e2e8f0', strokeWidth: 1 }}
-                        labelFormatter={() => ''}
-                        contentStyle={{
-                          background: 'rgba(15,23,42,0.9)',
-                          borderRadius: 8,
-                          border: '1px solid rgba(148,163,184,0.6)',
-                          fontSize: '10px',
-                          color: '#e2e8f0',
-                        }}
-                        formatter={(value, name) => {
-                          const safe = (v) => v === null || v === undefined || !Number.isFinite(v) ? null : v;
-                          if (name === 'globalLsRatio') {
-                            const v = safe(value);
-                            return [v === null ? '-' : `${v.toFixed(2)}x`, 'Global L/S'];
-                          }
-                          if (name === 'topLsRatio') {
-                            const v = safe(value);
-                            return [v === null ? '-' : `${v.toFixed(2)}x`, 'Whales L/S'];
-                          }
-                          if (name === 'openInterestUsd') {
-                            const v = safe(value);
-                            if (v === null) return ['-', 'Open Interest'];
-                            const abs = Math.abs(v);
-                            const label = abs >= 1e9 ? (v / 1e9).toFixed(2) + 'B' : abs >= 1e6 ? (v / 1e6).toFixed(2) + 'M' : v.toFixed(0);
-                            return [label, 'Open Interest'];
-                          }
-                          return [value, name];
-                        }}
+            {/* PANE 2: CLASSICAL MOMENTUM — RSI (14) & ADX (14) */}
+            <div className="chart-pane" id="pane-rsi-adx">
+              <div className="pane-header">
+                <div className="pane-title-group">
+                  <span className="pane-title">RSI (14) &amp; ADX (14)</span>
+                  <span className="pane-lens-tag classical">Classical</span>
+                  <div className="pane-readouts">
+                    <span className="pane-readout-item">
+                      <span className="legend-line" style={{ background: '#1e4b8f' }} />
+                      RSI {Number.isFinite(displayBar.rsi) ? displayBar.rsi.toFixed(1) : '—'}
+                    </span>
+                    <span className="pane-readout-item">
+                      <span className="legend-line dashed" style={{ color: '#a86408' }} />
+                      ADX {Number.isFinite(displayBar.adx) ? displayBar.adx.toFixed(1) : '—'}
+                    </span>
+                  </div>
+                </div>
+                <span className={`pane-status ${rsiStatus.cls}`}>{rsiStatus.text}</span>
+              </div>
+
+              <div className="pane-body-sub">
+                <ResponsiveContainer width="100%" height="100%">
+                  <ComposedChart
+                    data={chartData}
+                    syncId="btc-sync"
+                    margin={CHART_GEOMETRY.MARGIN_SUB}
+                    onMouseMove={handleChartMouseMove}
+                    onMouseLeave={handleChartMouseLeave}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" vertical={true} stroke="#efede6" />
+                    <XAxis dataKey="date" ticks={sharedXTicks} interval={0} hide padding={{ left: 0, right: 0 }} />
+                    <YAxis
+                      yAxisId="rsi"
+                      orientation="right"
+                      width={CHART_GEOMETRY.Y_AXIS_WIDTH}
+                      domain={[0, 100]}
+                      ticks={[30, 50, 70]}
+                      axisLine={{ stroke: '#ece9e1' }}
+                      tickLine={false}
+                      tick={{ fontSize: 9.5, fill: '#79828d', fontFamily: 'IBM Plex Mono' }}
+                    />
+                    <Tooltip
+                      cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }}
+                      content={() => null}
+                    />
+                    {/* Invisible bar locks identical Recharts band scale with main chart */}
+                    <Bar yAxisId="rsi" dataKey="_align" barSize={1} fill="transparent" isAnimationActive={false} />
+                    <ReferenceArea yAxisId="rsi" y1={30} y2={70} fill="#1e4b8f" fillOpacity={0.035} />
+                    <ReferenceLine yAxisId="rsi" y={70} stroke="#c23531" strokeDasharray="3 3" strokeOpacity={0.45} />
+                    <ReferenceLine yAxisId="rsi" y={50} stroke="#cbc6ba" strokeDasharray="2 4" strokeOpacity={0.6} />
+                    <ReferenceLine yAxisId="rsi" y={30} stroke="#0d7a59" strokeDasharray="3 3" strokeOpacity={0.45} />
+                    <Line yAxisId="rsi" type="monotone" dataKey="rsi" stroke="#1e4b8f" strokeWidth={1.5} dot={false} isAnimationActive={false} />
+                    <Line yAxisId="rsi" type="monotone" dataKey="adx" stroke="#a86408" strokeWidth={1.15} strokeDasharray="3 2" dot={false} connectNulls isAnimationActive={false} />
+                  </ComposedChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            {/* PANE 3: CLASSICAL TREND IMPULSE — MACD (12, 26, 9) */}
+            <div className="chart-pane" id="pane-macd">
+              <div className="pane-header">
+                <div className="pane-title-group">
+                  <span className="pane-title">MACD (12, 26, 9)</span>
+                  <span className="pane-lens-tag classical">Classical</span>
+                  <div className="pane-readouts">
+                    <span className="pane-readout-item">
+                      <span className="legend-line" style={{ background: '#1e4b8f' }} />
+                      MACD {Number.isFinite(displayBar.macdLine) ? displayBar.macdLine.toFixed(0) : '—'}
+                    </span>
+                    <span className="pane-readout-item">
+                      <span className="legend-line" style={{ background: '#a86408' }} />
+                      Sig {Number.isFinite(displayBar.macdSignal) ? displayBar.macdSignal.toFixed(0) : '—'}
+                    </span>
+                    <span className="pane-readout-item">
+                      Hist {Number.isFinite(displayBar.macdHist) ? displayBar.macdHist.toFixed(0) : '—'}
+                    </span>
+                  </div>
+                </div>
+                <span className={`pane-status ${macdStatus.cls}`}>{macdStatus.text}</span>
+              </div>
+
+              <div className="pane-body-sub">
+                <ResponsiveContainer width="100%" height="100%">
+                  <ComposedChart
+                    data={chartData}
+                    syncId="btc-sync"
+                    margin={CHART_GEOMETRY.MARGIN_SUB}
+                    onMouseMove={handleChartMouseMove}
+                    onMouseLeave={handleChartMouseLeave}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" vertical={true} stroke="#efede6" />
+                    <XAxis dataKey="date" ticks={sharedXTicks} interval={0} hide padding={{ left: 0, right: 0 }} />
+                    <YAxis
+                      yAxisId="macd"
+                      orientation="right"
+                      width={CHART_GEOMETRY.Y_AXIS_WIDTH}
+                      domain={['auto', 'auto']}
+                      tickCount={3}
+                      axisLine={{ stroke: '#ece9e1' }}
+                      tickLine={false}
+                      tick={{ fontSize: 9.5, fill: '#79828d', fontFamily: 'IBM Plex Mono' }}
+                      tickFormatter={(v) => Math.abs(v) >= 1000 ? `${(v / 1000).toFixed(1)}k` : v.toFixed(0)}
+                    />
+                    <Tooltip
+                      cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }}
+                      content={() => null}
+                    />
+                    <ReferenceLine yAxisId="macd" y={0} stroke="#cbc6ba" strokeDasharray="3 3" />
+                    <Bar yAxisId="macd" dataKey="macdHist" barSize={histBarSize} isAnimationActive={false}>
+                      {chartData.map((entry, idx) => (
+                        <Cell
+                          key={`m-${idx}`}
+                          fill={entry.macdHist >= 0 ? '#0d7a59' : '#c23531'}
+                          fillOpacity={0.55}
+                        />
+                      ))}
+                    </Bar>
+                    <Line yAxisId="macd" type="monotone" dataKey="macdLine" stroke="#1e4b8f" strokeWidth={1.3} dot={false} isAnimationActive={false} />
+                    <Line yAxisId="macd" type="monotone" dataKey="macdSignal" stroke="#a86408" strokeWidth={1.15} dot={false} isAnimationActive={false} />
+                  </ComposedChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            {/* PANE 4: DERIVATIVES MICROSTRUCTURE — FUNDING RATE / OI & WHALE L/S */}
+            <div className="chart-pane" id="pane-derivatives">
+              <div className="pane-header">
+                <div className="pane-title-group">
+                  <span className="pane-title">
+                    {showPositioning ? 'Open Interest & Whale L/S' : 'Perpetual Funding Rate (8h Avg)'}
+                  </span>
+                  <span className="pane-lens-tag quant">Microstructure</span>
+                  <div className="pane-readouts">
+                    {showPositioning ? (
+                      <>
+                        <span className="pane-readout-item">
+                          <span className="legend-line" style={{ background: '#1e4b8f' }} />
+                          Global {Number.isFinite(displayBar.globalLsRatio) ? `${displayBar.globalLsRatio.toFixed(2)}x` : '—'}
+                        </span>
+                        <span className="pane-readout-item">
+                          <span className="legend-line" style={{ background: '#a86408' }} />
+                          Whales {Number.isFinite(displayBar.topLsRatio) ? `${displayBar.topLsRatio.toFixed(2)}x` : '—'}
+                        </span>
+                        <span className="pane-readout-item">
+                          OI {utils.formatCompactUsd(displayBar.openInterestUsd)}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="pane-readout-item">
+                        8h {utils.formatPercent(displayBar.fundingRate, 4)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  {active.hasPositioningHistory && (
+                    <div className="segmented" role="group" aria-label="Derivatives Sub-Pane Mode">
+                      <button
+                        type="button"
+                        className={!showPositioning ? 'active' : ''}
+                        onClick={() => setDerivMode('funding')}
+                      >
+                        Funding
+                      </button>
+                      <button
+                        type="button"
+                        className={showPositioning ? 'active' : ''}
+                        onClick={() => setDerivMode('positioning')}
+                      >
+                        OI &amp; L/S
+                      </button>
+                    </div>
+                  )}
+                  <span
+                    className={`pane-status ${
+                      active.fundingExtreme?.side === 'long'
+                        ? 'bear'
+                        : active.fundingExtreme?.side === 'short'
+                          ? 'bull'
+                          : ''
+                    }`}
+                  >
+                    {active.fundingStats ? `${active.fundingStats.percentile.toFixed(0)}th pct · ${active.fundingExtreme.label}` : 'Normal'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="pane-body-sub">
+                <ResponsiveContainer width="100%" height="100%">
+                  {showPositioning ? (
+                    <ComposedChart
+                      data={chartData}
+                      syncId="btc-sync"
+                      margin={CHART_GEOMETRY.MARGIN_SUB}
+                      onMouseMove={handleChartMouseMove}
+                      onMouseLeave={handleChartMouseLeave}
+                    >
+                      <CartesianGrid strokeDasharray="3 3" vertical={true} stroke="#efede6" />
+                      <XAxis dataKey="date" ticks={sharedXTicks} interval={0} hide padding={{ left: 0, right: 0 }} />
+                      <YAxis yAxisId="oi" orientation="left" hide domain={['auto', 'auto']} />
+                      <YAxis
+                        yAxisId="ratio"
+                        orientation="right"
+                        width={CHART_GEOMETRY.Y_AXIS_WIDTH}
+                        domain={[0, 'auto']}
+                        tickCount={3}
+                        axisLine={{ stroke: '#ece9e1' }}
+                        tickLine={false}
+                        tick={{ fontSize: 9.5, fill: '#79828d', fontFamily: 'IBM Plex Mono' }}
+                        tickFormatter={(v) => `${v.toFixed(1)}x`}
                       />
-                      <Line yAxisId="oi" type="monotone" dataKey="openInterestUsd" stroke="#22c55e" strokeWidth={1} dot={false} strokeOpacity={0.7} />
-                      <Line yAxisId="ratio" type="monotone" dataKey="globalLsRatio" stroke="#38bdf8" strokeWidth={1} dot={false} />
-                      <Line yAxisId="ratio" type="monotone" dataKey="topLsRatio" stroke="#fb923c" strokeWidth={1} dot={false} />
+                      <Tooltip
+                        cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }}
+                        content={() => null}
+                      />
+                      <Bar yAxisId="ratio" dataKey="_align" barSize={1} fill="transparent" isAnimationActive={false} />
+                      <Line yAxisId="oi" type="monotone" dataKey="openInterestUsd" stroke="#0d7a59" strokeWidth={1.1} dot={false} strokeOpacity={0.65} connectNulls isAnimationActive={false} />
+                      <Line yAxisId="ratio" type="monotone" dataKey="globalLsRatio" stroke="#1e4b8f" strokeWidth={1.3} dot={false} connectNulls isAnimationActive={false} />
+                      <Line yAxisId="ratio" type="monotone" dataKey="topLsRatio" stroke="#a86408" strokeWidth={1.3} dot={false} connectNulls isAnimationActive={false} />
                     </ComposedChart>
                   ) : (
-                    // MEDIUM/LONG: Show only Funding
-                    <ComposedChart data={analysisResult.data} syncId="btc-sync" margin={{ top: 0, right: 10, left: 0, bottom: 0 }}>
-                      <XAxis dataKey="date" hide />
-                      <YAxis yAxisId="funding" orientation="right" width={50} axisLine={false} tickLine={false} tick={{ fontSize: 8, fill: '#64748b' }} domain={['auto', 'auto']} tickFormatter={(v) => `${(v * 100).toFixed(2)}%`} />
-                      <Tooltip
-                        cursor={{ stroke: '#e2e8f0', strokeWidth: 1 }}
-                        labelFormatter={() => ''}
-                        contentStyle={{
-                          background: 'rgba(15,23,42,0.9)',
-                          borderRadius: 8,
-                          border: '1px solid rgba(148,163,184,0.6)',
-                          fontSize: '10px',
-                          color: '#e2e8f0',
-                        }}
-                        formatter={(value, name) => {
-                          const safe = (v) => v === null || v === undefined || !Number.isFinite(v) ? null : v;
-                          if (name === 'fundingRate') {
-                            const v = safe(value);
-                            return [v === null ? '-' : `${(v * 100).toFixed(3)}%`, 'Funding Rate'];
-                          }
-                          return [value, name];
-                        }}
+                    <ComposedChart
+                      data={chartData}
+                      syncId="btc-sync"
+                      margin={CHART_GEOMETRY.MARGIN_SUB}
+                      onMouseMove={handleChartMouseMove}
+                      onMouseLeave={handleChartMouseLeave}
+                    >
+                      <CartesianGrid strokeDasharray="3 3" vertical={true} stroke="#efede6" />
+                      <XAxis dataKey="date" ticks={sharedXTicks} interval={0} hide padding={{ left: 0, right: 0 }} />
+                      <YAxis
+                        yAxisId="funding"
+                        orientation="right"
+                        width={CHART_GEOMETRY.Y_AXIS_WIDTH}
+                        domain={['auto', 'auto']}
+                        tickCount={3}
+                        axisLine={{ stroke: '#ece9e1' }}
+                        tickLine={false}
+                        tick={{ fontSize: 9.5, fill: '#79828d', fontFamily: 'IBM Plex Mono' }}
+                        tickFormatter={(v) => `${(v * 100).toFixed(2)}%`}
                       />
-                      <ReferenceLine yAxisId="funding" y={0} stroke="#64748b" strokeDasharray="3 3" />
-                      <Bar yAxisId="funding" dataKey="fundingRate" barSize={2}>
-                        {analysisResult.data.map((entry, index) => (
-                          <Cell key={`fund-cell-${index}`} fill={entry.fundingRate > 0 ? '#ef4444' : '#22c55e'} fillOpacity={0.6} />
+                      <Tooltip
+                        cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }}
+                        content={() => null}
+                      />
+                      <ReferenceLine yAxisId="funding" y={0} stroke="#cbc6ba" strokeDasharray="3 3" />
+                      <Bar yAxisId="funding" dataKey="fundingRate" barSize={histBarSize} isAnimationActive={false}>
+                        {chartData.map((entry, idx) => (
+                          <Cell
+                            key={`f-${idx}`}
+                            fill={entry.fundingRate > 0 ? '#c23531' : '#0d7a59'}
+                            fillOpacity={0.62}
+                          />
                         ))}
                       </Bar>
                     </ComposedChart>
                   )}
                 </ResponsiveContainer>
               </div>
+            </div>
 
-              {/* Fear & Greed Z + GT Z */}
-              <div className="h-1/3 w-full">
-                <ResponsiveContainer>
-                  <ComposedChart data={analysisResult.data} syncId="btc-sync" margin={{ top: 0, right: 10, left: 0, bottom: 0 }}>
-                    <XAxis dataKey="date" hide />
-                    <YAxis yAxisId="fng" orientation="right" width={50} axisLine={false} tickLine={false} tick={{ fontSize: 8, fill: '#64748b' }} domain={['auto', 'auto']} />
-                    <Tooltip
-                      cursor={{ stroke: '#e2e8f0', strokeWidth: 1 }}
-                      labelFormatter={() => ''}
-                      contentStyle={{
-                        background: 'rgba(15,23,42,0.9)',
-                        borderRadius: 8,
-                        border: '1px solid rgba(148,163,184,0.6)',
-                        fontSize: '10px',
-                        color: '#e2e8f0',
-                      }}
-                      formatter={(value, name) => {
-                        const safe = value === null || value === undefined || !Number.isFinite(value) ? null : value;
-                        let label = name;
-                        if (name === 'fearGreedZ') label = 'F&G Z';
-                        if (name === 'gtCompositeZ') label = 'GT Composite Z';
-                        return [safe === null ? '-' : safe.toFixed(2), label];
-                      }}
+            {/* PANE 5 (BOTTOM): MODERN AI / ALT-DATA SENTIMENT Z-SCORES + SHARED X-AXIS */}
+            <div className="chart-pane" id="pane-sentiment-z">
+              <div className="pane-header">
+                <div className="pane-title-group">
+                  <span className="pane-title">Sentiment Z-Scores (180D Rolling)</span>
+                  <span className="pane-lens-tag quant">AI / Alt-Data</span>
+                  <div className="pane-readouts">
+                    <span className="pane-readout-item">
+                      <span className="legend-line" style={{ background: '#0d7a59' }} />
+                      F&amp;G Z {Number.isFinite(displayBar.fearGreedZ) ? displayBar.fearGreedZ.toFixed(2) : '—'}
+                      {Number.isFinite(displayBar.fearGreed) ? ` (${displayBar.fearGreed})` : ''}
+                    </span>
+                    <span className="pane-readout-item">
+                      <span className="legend-line dashed" style={{ color: '#0f627a' }} />
+                      GT Z {Number.isFinite(displayBar.gtCompositeZ) ? displayBar.gtCompositeZ.toFixed(2) : '—'}
+                    </span>
+                  </div>
+                </div>
+                <span className={`pane-status ${sentStatus.cls}`}>{sentStatus.text}</span>
+              </div>
+
+              <div className="pane-body-bottom">
+                <ResponsiveContainer width="100%" height="100%">
+                  <ComposedChart
+                    data={chartData}
+                    syncId="btc-sync"
+                    margin={CHART_GEOMETRY.MARGIN_BOTTOM}
+                    onMouseMove={handleChartMouseMove}
+                    onMouseLeave={handleChartMouseLeave}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" vertical={true} stroke="#efede6" />
+                    <XAxis
+                      dataKey="date"
+                      ticks={sharedXTicks}
+                      minTickGap={28}
+                      padding={{ left: 0, right: 0 }}
+                      tickFormatter={utils.formatShortDate}
+                      axisLine={{ stroke: '#e1ddd4' }}
+                      tickLine={false}
+                      tick={{ fontSize: 10, fill: '#79828d', fontFamily: 'IBM Plex Mono' }}
                     />
-                    <ReferenceLine yAxisId="fng" y={0} stroke="#64748b" strokeDasharray="3 3" strokeOpacity={0.7} />
-                    <ReferenceLine yAxisId="fng" y={2} stroke="#22c55e" strokeDasharray="3 3" strokeOpacity={0.3} />
-                    <ReferenceLine yAxisId="fng" y={-2} stroke="#ef4444" strokeDasharray="3 3" strokeOpacity={0.3} />
-                    <Line yAxisId="fng" type="monotone" dataKey="fearGreedZ" stroke="#22c55e" strokeWidth={1.5} dot={false} strokeOpacity={0.9} name="F&G Z" />
-                    <Line yAxisId="fng" type="monotone" dataKey="gtCompositeZ" stroke="#3b82f6" strokeWidth={1.2} dot={false} strokeOpacity={0.8} name="GT Composite Z" connectNulls={true} />
+                    <YAxis
+                      yAxisId="sent"
+                      orientation="right"
+                      width={CHART_GEOMETRY.Y_AXIS_WIDTH}
+                      domain={[-3, 3]}
+                      ticks={[-2, 0, 2]}
+                      axisLine={{ stroke: '#ece9e1' }}
+                      tickLine={false}
+                      tick={{ fontSize: 9.5, fill: '#79828d', fontFamily: 'IBM Plex Mono' }}
+                      tickFormatter={(v) => `${v > 0 ? '+' : ''}${v}σ`}
+                    />
+                    <Tooltip
+                      cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }}
+                      content={() => null}
+                    />
+                    {/* Invisible bar guarantees exact same band scale as main chart */}
+                    <Bar yAxisId="sent" dataKey="_align" barSize={1} fill="transparent" isAnimationActive={false} />
+                    <ReferenceLine yAxisId="sent" y={2} stroke="#c23531" strokeDasharray="3 3" strokeOpacity={0.45} />
+                    <ReferenceLine yAxisId="sent" y={0} stroke="#cbc6ba" strokeDasharray="3 3" strokeOpacity={0.8} />
+                    <ReferenceLine yAxisId="sent" y={-2} stroke="#0d7a59" strokeDasharray="3 3" strokeOpacity={0.45} />
+                    <Line
+                      yAxisId="sent"
+                      type="monotone"
+                      dataKey="fearGreedZ"
+                      stroke="#0d7a59"
+                      strokeWidth={1.55}
+                      dot={false}
+                      connectNulls
+                      isAnimationActive={false}
+                    />
+                    <Line
+                      yAxisId="sent"
+                      type="monotone"
+                      dataKey="gtCompositeZ"
+                      stroke="#0f627a"
+                      strokeWidth={1.25}
+                      strokeDasharray="3 2"
+                      dot={false}
+                      connectNulls
+                      isAnimationActive={false}
+                    />
                   </ComposedChart>
                 </ResponsiveContainer>
               </div>
             </div>
-          </div>
+          </section>
 
-          {/* RIGHT COL: STATS & WIDGETS */}
-          <div className="flex flex-col gap-4">
-            <SignalCard tradeSetups={tradeSetups} score={score} />
-            <BacktestCard stats={backtestStats} />
+          {/* RIGHT RESEARCH & DECISION RAIL */}
+          <aside className="research-rail" aria-label="AI Signal Synthesis and Execution Desk">
+            <AnalystSynthesisPanel analysis={active} />
+            <FactorAttributionPanel factors={active.factors} regression={active.regression} />
+            <TradePlanPanel tradeSetups={active.tradeSetups} />
+            <DerivativesDeskPanel
+              analysis={active}
+              fundingRealTime={fundingRealTime}
+              perpSnapshot={perpSnapshot}
+            />
+          </aside>
+        </main>
 
-            {/* TRADE PLANS */}
-            <div className="grid grid-cols-2 gap-2">
-              <TradePlanCard
-                setup={tradeSetups.long}
-                type="long"
-                isActive={tradeSetups.recommendation.includes('LONG')}
-              />
-              <TradePlanCard
-                setup={tradeSetups.short}
-                type="short"
-                isActive={tradeSetups.recommendation.includes('SHORT')}
-              />
-            </div>
+        {/* BOTTOM ARCHITECTURAL DEEP-DIVE ROW */}
+        <section className="deep-grid" aria-label="Classical Levels and Quantitative Backtest">
+          <ClassicalLevelsPanel analysis={active} />
+          <BacktestAuditPanel backtestStats={active.backtestStats} tfConfig={active.tfConfig} />
+        </section>
 
-            <FundingWidget fundingRealTime={fundingRealTime} />
-            <DerivativesWidget derivatives={analysisResult.derivatives} derivativesSentiment={derivativesSentiment} />
-          </div>
-        </div>
+        <footer className="app-footer">
+          <span>Data provenance: {feedLabel}</span>
+          <span>Analytical research tool combining classical technical charting and quantitative models — not financial advice.</span>
+        </footer>
       </div>
     );
   };
 
-  // Mount the application
   const rootEl = document.getElementById('root');
   if (rootEl) {
     const root = ReactDOM.createRoot(rootEl);

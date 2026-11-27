@@ -1,6 +1,7 @@
 /**
  * Bitcoin AI Analyst - API Module
- * All data fetching functions for market data, derivatives, and sentiment
+ * Multi-source data loaders for daily OHLCV, perpetual derivatives, and sentiment
+ * Prioritizes direct CORS-enabled endpoints with graceful fallbacks.
  */
 (function() {
   'use strict';
@@ -9,88 +10,311 @@
   const { config, utils } = window.BTC;
 
   // ============================================
-  // CORE FETCH UTILITY
+  // CORE FETCH UTILITIES
   // ============================================
 
-  async function fetchJson(targetUrl) {
+  async function fetchDirectJson(url, timeoutMs = 6000) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { signal: controller.signal });
+      clearTimeout(timeoutId);
+      if (!res.ok) return null;
+      return await res.json();
+    } catch (e) {
+      clearTimeout(timeoutId);
+      return null;
+    }
+  }
+
+  async function fetchJson(targetUrl, timeoutMs = 3000) {
     const urlWithTime = `${targetUrl}${targetUrl.includes('?') ? '&' : '?'}t=${Date.now()}`;
-    let lastError = null;
 
     for (const generateProxyUrl of config.PROXY_GENERATORS) {
-      try {
-        const proxyUrl = generateProxyUrl(urlWithTime);
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 5000);
-
-        const res = await fetch(proxyUrl, { signal: controller.signal });
-        clearTimeout(timeoutId);
-
-        if (res.ok) return await res.json();
-      } catch (e) {
-        lastError = e;
-      }
+      const proxyUrl = generateProxyUrl(urlWithTime);
+      const data = await fetchDirectJson(proxyUrl, timeoutMs);
+      if (data) return data;
     }
     return null;
   }
 
   // ============================================
-  // FUNDING RATE DATA
+  // DAILY SPOT OHLCV (2000 DAYS, DIRECT CORS)
+  // ============================================
+
+  async function fetchBinanceKlines(baseUrl, totalDays = 2000) {
+    try {
+      // Batch 1: latest 1000 days
+      const latest = await fetchDirectJson(
+        `${baseUrl}?symbol=${config.SYMBOL}&interval=1d&limit=1000`,
+        7000
+      );
+      if (!Array.isArray(latest) || latest.length < 100) return null;
+
+      let all = latest;
+
+      // Batch 2: prior 1000 days before earliest open time
+      if (totalDays > 1000 && latest.length >= 900) {
+        const earliestOpenTime = Number(latest[0][0]);
+        if (Number.isFinite(earliestOpenTime) && earliestOpenTime > 0) {
+          const older = await fetchDirectJson(
+            `${baseUrl}?symbol=${config.SYMBOL}&interval=1d&limit=1000&endTime=${earliestOpenTime - 1}`,
+            7000
+          );
+          if (Array.isArray(older) && older.length > 0) {
+            all = older.concat(latest);
+          }
+        }
+      }
+
+      // Normalize into { time (sec), open, high, low, close, volumeto }
+      const seenDates = new Set();
+      const normalized = [];
+      for (const k of all) {
+        const openTimeMs = Number(k[0]);
+        const open = parseFloat(k[1]);
+        const high = parseFloat(k[2]);
+        const low = parseFloat(k[3]);
+        const close = parseFloat(k[4]);
+        const baseVol = parseFloat(k[5]);
+        const quoteVol = parseFloat(k[7]);
+        if (!Number.isFinite(openTimeMs) || !Number.isFinite(close) || close <= 0) continue;
+
+        const dateStr = new Date(openTimeMs).toISOString().split('T')[0];
+        if (seenDates.has(dateStr)) continue;
+        seenDates.add(dateStr);
+
+        normalized.push({
+          time: Math.floor(openTimeMs / 1000),
+          open,
+          high,
+          low,
+          close,
+          volumeto: Number.isFinite(quoteVol) && quoteVol > 0 ? quoteVol : baseVol * close,
+          baseVolume: Number.isFinite(baseVol) ? baseVol : 0
+        });
+      }
+
+      normalized.sort((a, b) => a.time - b.time);
+      return normalized.length >= 100 ? normalized : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function fetchCoinbaseCandles() {
+    try {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const chunkSec = 290 * 86400;
+      const chunks = [];
+      for (let c = 0; c < 4; c++) {
+        const end = nowSec - c * chunkSec;
+        const start = end - chunkSec;
+        const url = `${config.API.COINBASE_CANDLES}?granularity=86400&start=${new Date(start * 1000).toISOString()}&end=${new Date(end * 1000).toISOString()}`;
+        chunks.push(fetchDirectJson(url, 6000));
+      }
+      const results = await Promise.all(chunks);
+      const map = new Map();
+      results.forEach((arr) => {
+        if (!Array.isArray(arr)) return;
+        arr.forEach((row) => {
+          // Coinbase format: [time, low, high, open, close, volume]
+          const [t, low, high, open, close, vol] = row;
+          if (!Number.isFinite(t) || !Number.isFinite(close) || close <= 0) return;
+          map.set(t, {
+            time: t,
+            open: Number(open),
+            high: Number(high),
+            low: Number(low),
+            close: Number(close),
+            volumeto: Number(vol) * Number(close),
+            baseVolume: Number(vol)
+          });
+        });
+      });
+      const out = Array.from(map.values()).sort((a, b) => a.time - b.time);
+      return out.length >= 100 ? out : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function fetchDailyOhlcv() {
+    // 1. Binance Vision global spot (Direct CORS *, deepest liquidity)
+    const vision = await fetchBinanceKlines(config.API.BINANCE_VISION_KLINES, 2000);
+    if (vision) return { candles: vision, source: 'Binance Spot' };
+
+    // 2. Binance US spot (Direct CORS *)
+    const binUs = await fetchBinanceKlines(config.API.BINANCE_US_KLINES, 2000);
+    if (binUs) return { candles: binUs, source: 'Binance.US' };
+
+    // 3. Coinbase Exchange (Direct CORS *)
+    const cb = await fetchCoinbaseCandles();
+    if (cb) return { candles: cb, source: 'Coinbase' };
+
+    // 4. Legacy CryptoCompare fallback
+    const ccUrl = `${config.API.CRYPTO_COMPARE}?fsym=BTC&tsym=USD&limit=2000`;
+    const ccDirect = await fetchDirectJson(ccUrl, 6000);
+    if (ccDirect?.Response === 'Success' && Array.isArray(ccDirect.Data?.Data)) {
+      return { candles: ccDirect.Data.Data, source: 'CryptoCompare' };
+    }
+
+    return null;
+  }
+
+  // ============================================
+  // FUNDING RATE DATA (OKX DIRECT CORS + FALLBACK)
   // ============================================
 
   async function fetchFundingHistory() {
     const history = {};
+    const sourcesUsed = [];
+
+    const addSample = (tsMs, rate) => {
+      if (!Number.isFinite(tsMs) || !Number.isFinite(rate)) return;
+      const dateStr = new Date(tsMs).toISOString().split('T')[0];
+      if (!history[dateStr]) history[dateStr] = [];
+      history[dateStr].push(rate);
+    };
+
+    // 1. Direct CORS Deribit BTC-PERPETUAL 8h Funding History (~390 days in two fast parallel waves)
     try {
-      const symbol = config.SYMBOL;
-      const limit = 1000;
-      let startTime = Date.UTC(2019, 0, 1);
-      const now = Date.now();
-      let pageCount = 0;
-      const MAX_PAGES = 10;
+      const nowMs = Date.now();
+      const chunkMs = 30 * 86400 * 1000;
+      const totalChunks = 13; // ~390 days
 
-      while (startTime < now && pageCount < MAX_PAGES) {
-        const url = `${config.API.BINANCE_FUNDING}?symbol=${symbol}&limit=${limit}&startTime=${startTime}`;
-        const batch = await fetchJson(url);
+      const fetchChunk = (idx) => {
+        const end = nowMs - idx * chunkMs;
+        const start = end - chunkMs;
+        const url = `${config.API.DERIBIT_FUNDING_HIST}?instrument_name=BTC-PERPETUAL&start_timestamp=${start}&end_timestamp=${end}`;
+        return fetchDirectJson(url, 5000);
+      };
 
-        if (!Array.isArray(batch) || batch.length === 0) break;
+      const wave1 = await Promise.all([0, 1, 2, 3, 4, 5, 6].map(fetchChunk));
+      const wave2 = await Promise.all([7, 8, 9, 10, 11, 12].slice(0, totalChunks - 7).map(fetchChunk));
 
-        for (const d of batch) {
-          const t = d.fundingTime || d.fundingTime === 0 ? d.fundingTime : null;
-          const r = parseFloat(d.fundingRate);
-          if (!t || !Number.isFinite(r)) continue;
+      let dbCount = 0;
+      wave1.concat(wave2).forEach((json) => {
+        const arr = Array.isArray(json?.result) ? json.result : [];
+        arr.forEach((row) => {
+          const ts = Number(row.timestamp);
+          const r8 = Number(row.interest_8h);
+          if (Number.isFinite(ts) && Number.isFinite(r8)) {
+            addSample(ts, r8);
+            dbCount++;
+          }
+        });
+      });
 
-          const dateStr = new Date(t).toISOString().split('T')[0];
-          if (!history[dateStr]) history[dateStr] = [];
-          history[dateStr].push(r);
+      if (dbCount > 24) sourcesUsed.push('Deribit');
+    } catch (e) {
+      console.warn('[Funding] Deribit history fetch failed', e);
+    }
+
+    // 2. Direct CORS OKX Perpetual Swap recent 90D Funding History (blended for multi-venue accuracy)
+    try {
+      let afterTs = '';
+      let okxCount = 0;
+      for (let page = 0; page < 4; page++) {
+        const url = `${config.API.OKX_FUNDING_HIST}?instId=BTC-USDT-SWAP&limit=100${afterTs ? `&after=${afterTs}` : ''}`;
+        const json = await fetchDirectJson(url, 4500);
+        const batch = json?.code === '0' && Array.isArray(json.data) ? json.data : [];
+        if (!batch.length) break;
+
+        for (const item of batch) {
+          addSample(Number(item.fundingTime), parseFloat(item.fundingRate));
+          okxCount++;
         }
 
-        const lastTime = Math.max(...batch.map(x => x.fundingTime || 0));
-        if (!Number.isFinite(lastTime) || lastTime <= startTime) break;
-
-        startTime = lastTime + 1;
-        pageCount += 1;
+        const lastTs = batch[batch.length - 1]?.fundingTime;
+        if (!lastTs || lastTs === afterTs) break;
+        afterTs = lastTs;
       }
-
-      return history;
+      if (okxCount > 10) sourcesUsed.push('OKX');
     } catch (e) {
-      console.error('Funding history fetch failed', e);
-      return history;
+      console.warn('[Funding] OKX history fetch failed', e);
     }
+
+    return {
+      history,
+      source: sourcesUsed.length ? `${sourcesUsed.join(' + ')} Perp` : null
+    };
   }
 
   async function fetchRealTimeFunding() {
+    // 1. Direct CORS OKX Live Funding Rate
     try {
-      const data = await fetchJson(`${config.API.BINANCE_PREMIUM}?symbol=${config.SYMBOL}`);
+      const json = await fetchDirectJson(
+        `${config.API.OKX_FUNDING}?instId=BTC-USDT-SWAP`,
+        5000
+      );
+      const item = json?.code === '0' ? json.data?.[0] : null;
+      if (item && item.fundingRate !== undefined) {
+        const rate = parseFloat(item.fundingRate);
+        const nextRate = item.nextFundingRate ? parseFloat(item.nextFundingRate) : null;
+        if (Number.isFinite(rate)) {
+          return {
+            rate,
+            nextRate: Number.isFinite(nextRate) ? nextRate : null,
+            nextTime: parseInt(item.fundingTime, 10),
+            annualized: rate * 3 * 365,
+            source: 'OKX'
+          };
+        }
+      }
+    } catch (e) {
+      // fallback below
+    }
+
+    // 2. Fallback: Binance Premium Index via proxy
+    try {
+      const data = await fetchJson(`${config.API.BINANCE_PREMIUM}?symbol=${config.SYMBOL}`, 2500);
       if (data && data.lastFundingRate) {
+        const rate = parseFloat(data.lastFundingRate);
         return {
-          rate: parseFloat(data.lastFundingRate),
-          nextTime: parseInt(data.nextFundingTime),
-          annualized: parseFloat(data.lastFundingRate) * 3 * 365
+          rate,
+          nextTime: parseInt(data.nextFundingTime, 10),
+          annualized: rate * 3 * 365,
+          source: 'Binance'
         };
       }
-      return null;
     } catch (e) {
-      return null;
+      // ignore
     }
+
+    return null;
+  }
+
+  async function fetchPerpSnapshot() {
+    // Parallel direct-CORS perpetual market telemetry (OKX OI + Deribit Perp Book)
+    const [okxOiJson, deribitJson] = await Promise.all([
+      fetchDirectJson(`${config.API.OKX_OI}?instType=SWAP&instId=BTC-USDT-SWAP`, 5000),
+      fetchDirectJson(`${config.API.DERIBIT_BOOK}?instrument_name=BTC-PERPETUAL`, 5000)
+    ]);
+
+    const okxItem = okxOiJson?.code === '0' ? okxOiJson.data?.[0] : null;
+    const dbItem = Array.isArray(deribitJson?.result) ? deribitJson.result[0] : null;
+
+    if (!okxItem && !dbItem) return null;
+
+    const okxOiUsd = okxItem ? parseFloat(okxItem.oiUsd) : null;
+    const okxOiBtc = okxItem ? parseFloat(okxItem.oiCcy) : null;
+    const deribitOiUsd = dbItem ? Number(dbItem.open_interest) : null;
+    const markPrice = dbItem ? Number(dbItem.mark_price) : null;
+    const estIndex = dbItem ? Number(dbItem.estimated_delivery_price) : null;
+    const basisPct = Number.isFinite(markPrice) && Number.isFinite(estIndex) && estIndex > 0
+      ? (markPrice - estIndex) / estIndex
+      : null;
+
+    return {
+      okxOiUsd: Number.isFinite(okxOiUsd) ? okxOiUsd : null,
+      okxOiBtc: Number.isFinite(okxOiBtc) ? okxOiBtc : null,
+      deribitOiUsd: Number.isFinite(deribitOiUsd) ? deribitOiUsd : null,
+      deribitVol24hUsd: dbItem && Number.isFinite(Number(dbItem.volume_usd)) ? Number(dbItem.volume_usd) : null,
+      deribitFunding8h: dbItem && Number.isFinite(Number(dbItem.funding_8h)) ? Number(dbItem.funding_8h) : null,
+      markPrice: Number.isFinite(markPrice) ? markPrice : null,
+      basisPct
+    };
   }
 
   // ============================================
@@ -99,43 +323,45 @@
 
   async function fetchGoogleTrendsHistory() {
     const history = {};
-    try {
-      const res = await fetch('./btc_google_trends.json?t=' + Date.now());
-      
-      if (!res.ok) {
-        console.warn('[GT] trends JSON not found / status', res.status);
-        return history;
+    // Try GitHub-Action-updated path first, then root fallback
+    const candidates = [
+      './public/btc_google_trends.json',
+      './btc_google_trends.json'
+    ];
+
+    for (const path of candidates) {
+      try {
+        const res = await fetch(`${path}?t=${Date.now()}`);
+        if (!res.ok) continue;
+        const rows = await res.json();
+        if (!Array.isArray(rows) || !rows.length) continue;
+
+        rows.forEach((row) => {
+          const rawDate = row.date || row.Date || row.ds;
+          if (!rawDate) return;
+          const dateStr = String(rawDate).slice(0, 10);
+
+          const btcRaw = row.bitcoin ?? row.btc ?? row.search_bitcoin ?? null;
+          const buyRaw = row.buy_bitcoin ?? row.buyBitcoin ?? row.search_buy_bitcoin ?? null;
+          const crashRaw = row.bitcoin_crash ?? row.bitcoinCrash ?? row.search_bitcoin_crash ?? null;
+
+          const btc = btcRaw != null ? Number(btcRaw) : NaN;
+          const buy = buyRaw != null ? Number(buyRaw) : NaN;
+          const crash = crashRaw != null ? Number(crashRaw) : NaN;
+
+          history[dateStr] = {
+            bitcoin: Number.isFinite(btc) ? btc : null,
+            buyBitcoin: Number.isFinite(buy) ? buy : null,
+            bitcoinCrash: Number.isFinite(crash) ? crash : null
+          };
+        });
+
+        if (Object.keys(history).length > 0) return history;
+      } catch (e) {
+        // try next path
       }
-
-      const rows = await res.json();
-      if (!Array.isArray(rows)) {
-        console.warn('[GT] unexpected payload', rows);
-        return history;
-      }
-
-      rows.forEach((row) => {
-        const rawDate = row.date || row.Date || row.ds;
-        if (!rawDate) return;
-
-        const dateStr = String(rawDate).slice(0, 10);
-
-        const btcRaw = row.bitcoin ?? row.btc ?? row.search_bitcoin ?? null;
-        const buyRaw = row.buy_bitcoin ?? row.buyBitcoin ?? row.search_buy_bitcoin ?? null;
-        const crashRaw = row.bitcoin_crash ?? row.bitcoinCrash ?? row.search_bitcoin_crash ?? null;
-
-        const btc = Number(btcRaw);
-        const buy = Number(buyRaw);
-        const crash = Number(crashRaw);
-
-        history[dateStr] = {
-          bitcoin: Number.isFinite(btc) ? btc : null,
-          buyBitcoin: Number.isFinite(buy) ? buy : null,
-          bitcoinCrash: Number.isFinite(crash) ? crash : null,
-        };
-      });
-    } catch (e) {
-      console.error('[GT] Google Trends fetch failed', e);
     }
+
     return history;
   }
 
@@ -144,29 +370,9 @@
     const url = config.API.FEAR_GREED;
 
     try {
-      let json = null;
-
-      // Try direct first
-      try {
-        const res = await fetch(url);
-        if (res.ok) {
-          json = await res.json();
-          console.log('[FNG] direct ok, count:', json?.data?.length);
-        }
-      } catch (e) {
-        console.warn('[FNG] direct fetch failed', e);
-      }
-
-      // Fallback to proxy
-      if (!json) {
-        json = await fetchJson(url);
-        console.log('[FNG] proxy response', json && json.data && json.data.length);
-      }
-
-      if (!json || !Array.isArray(json.data)) {
-        console.warn('[FNG] unexpected payload', json);
-        return history;
-      }
+      let json = await fetchDirectJson(url, 6000);
+      if (!json) json = await fetchJson(url, 3000);
+      if (!json || !Array.isArray(json.data)) return history;
 
       json.data.forEach((row) => {
         const ts = Number(row.timestamp);
@@ -176,73 +382,64 @@
         const dateStr = new Date(ts * 1000).toISOString().split('T')[0];
         history[dateStr] = {
           fearGreed: val,
-          fearGreedClass: row.value_classification || '',
+          fearGreedClass: row.value_classification || ''
         };
       });
-
-      return history;
     } catch (e) {
-      console.error('[FNG] fetch failed', e);
-      return history;
+      console.warn('[FNG] fetch failed', e);
     }
+    return history;
   }
 
   // ============================================
-  // OPEN INTEREST DATA
+  // OPPORTUNISTIC BINANCE FUTURES POSITIONING
   // ============================================
 
   async function fetchOpenInterestHistory() {
     const history = {};
     try {
       const url = `${config.API.BINANCE_OI_HIST}?symbol=${config.SYMBOL}&period=1d&limit=365`;
-
-      const raw = await fetchJson(url);
+      const raw = await fetchJson(url, 2200);
       const arr = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.data)) ? raw.data : [];
 
-      arr.forEach(d => {
+      arr.forEach((d) => {
         const t = Number(d.timestamp ?? d.time);
         const oiRaw = d.sumOpenInterest ?? d.openInterest ?? d.sumOpenInterestValue;
         const oi = Number(oiRaw);
         if (!Number.isFinite(t) || !Number.isFinite(oi)) return;
 
-        const dateStr = new Date(Number(t)).toISOString().split('T')[0];
+        const dateStr = new Date(t).toISOString().split('T')[0];
         const oiValRaw = d.sumOpenInterestValue;
         const oiVal = oiValRaw != null ? parseFloat(oiValRaw) : null;
 
         history[dateStr] = {
           openInterest: oi,
-          openInterestUsd: Number.isFinite(oiVal) ? oiVal : null,
+          openInterestUsd: Number.isFinite(oiVal) ? oiVal : null
         };
       });
     } catch (e) {
-      console.error('Open interest history fetch failed', e);
+      // optional enrichment
     }
     return history;
   }
 
-  // ============================================
-  // LONG/SHORT RATIO DATA
-  // ============================================
-
   async function fetchLongShortHistory() {
     try {
       const [global, topPos] = await Promise.all([
-        fetchJson(`${config.API.BINANCE_GLOBAL_LS}?symbol=${config.SYMBOL}&period=1d&limit=365`),
-        fetchJson(`${config.API.BINANCE_TOP_POS}?symbol=${config.SYMBOL}&period=1d&limit=365`),
+        fetchJson(`${config.API.BINANCE_GLOBAL_LS}?symbol=${config.SYMBOL}&period=1d&limit=365`, 2200),
+        fetchJson(`${config.API.BINANCE_TOP_POS}?symbol=${config.SYMBOL}&period=1d&limit=365`, 2200)
       ]);
 
       const raw = {};
-
       if (Array.isArray(global)) {
-        global.forEach(d => {
+        global.forEach((d) => {
           const dateStr = new Date(Number(d.timestamp)).toISOString().split('T')[0];
           if (!raw[dateStr]) raw[dateStr] = { global: [], top: [] };
           raw[dateStr].global.push(Number(d.longShortRatio));
         });
       }
-
       if (Array.isArray(topPos)) {
-        topPos.forEach(d => {
+        topPos.forEach((d) => {
           const dateStr = new Date(Number(d.timestamp)).toISOString().split('T')[0];
           if (!raw[dateStr]) raw[dateStr] = { global: [], top: [] };
           raw[dateStr].top.push(Number(d.longShortRatio));
@@ -255,140 +452,114 @@
         const t = val.top;
         history[date] = {
           global: g.length ? g.reduce((a, b) => a + b, 0) / g.length : null,
-          top: t.length ? t.reduce((a, b) => a + b, 0) / t.length : null,
+          top: t.length ? t.reduce((a, b) => a + b, 0) / t.length : null
         };
       });
-
       return history;
     } catch (e) {
       return {};
     }
   }
 
-  // ============================================
-  // REAL-TIME DERIVATIVES
-  // ============================================
-
   async function fetchBinanceGlobal() {
     try {
-      const data = await fetchJson(`${config.API.BINANCE_GLOBAL_LS}?symbol=${config.SYMBOL}&period=5m&limit=1`);
+      const data = await fetchJson(`${config.API.BINANCE_GLOBAL_LS}?symbol=${config.SYMBOL}&period=5m&limit=1`, 2200);
       if (!Array.isArray(data) || data.length === 0) return null;
       const last = data[data.length - 1];
-      return { 
-        longPct: Number(last.longAccount), 
-        shortPct: Number(last.shortAccount), 
-        ratio: Number(last.longShortRatio) 
+      return {
+        longPct: Number(last.longAccount),
+        shortPct: Number(last.shortAccount),
+        ratio: Number(last.longShortRatio)
       };
-    } catch (e) { 
-      return null; 
+    } catch (e) {
+      return null;
     }
   }
 
   async function fetchBinanceTop() {
     try {
       const [acc, pos] = await Promise.all([
-        fetchJson(`${config.API.BINANCE_TOP_ACC}?symbol=${config.SYMBOL}&period=5m&limit=1`),
-        fetchJson(`${config.API.BINANCE_TOP_POS}?symbol=${config.SYMBOL}&period=5m&limit=1`),
+        fetchJson(`${config.API.BINANCE_TOP_ACC}?symbol=${config.SYMBOL}&period=5m&limit=1`, 2200),
+        fetchJson(`${config.API.BINANCE_TOP_POS}?symbol=${config.SYMBOL}&period=5m&limit=1`, 2200)
       ]);
-      if (!Array.isArray(acc) || !Array.isArray(pos)) return null;
+      if (!Array.isArray(acc) || !Array.isArray(pos) || !acc.length || !pos.length) return null;
       const lastAcc = acc[acc.length - 1];
       const lastPos = pos[pos.length - 1];
 
-      const safeLongAcc = Number(lastAcc?.longAccount ?? lastAcc?.longQty ?? 0);
-      const safeShortAcc = Number(lastAcc?.shortAccount ?? lastAcc?.shortQty ?? 0);
-      const safeLongPos = Number(lastPos?.longAccount ?? lastPos?.longQty ?? 0);
-      const safeShortPos = Number(lastPos?.shortAccount ?? lastPos?.shortQty ?? 0);
-
       return {
-        accounts: { longPct: safeLongAcc, shortPct: safeShortAcc, ratio: Number(lastAcc?.longShortRatio || 0) },
-        positions: { longPct: safeLongPos, shortPct: safeShortPos, ratio: Number(lastPos?.longShortRatio || 0) }
+        accounts: {
+          longPct: Number(lastAcc?.longAccount ?? lastAcc?.longQty ?? 0),
+          shortPct: Number(lastAcc?.shortAccount ?? lastAcc?.shortQty ?? 0),
+          ratio: Number(lastAcc?.longShortRatio || 0)
+        },
+        positions: {
+          longPct: Number(lastPos?.longAccount ?? lastPos?.longQty ?? 0),
+          shortPct: Number(lastPos?.shortAccount ?? lastPos?.shortQty ?? 0),
+          ratio: Number(lastPos?.longShortRatio || 0)
+        }
       };
-    } catch (e) { 
-      return null; 
+    } catch (e) {
+      return null;
     }
   }
 
   async function fetchBybit() {
     try {
-      const json = await fetchJson(`${config.API.BYBIT_RATIO}?category=linear&symbol=${config.SYMBOL}&period=5min&limit=1`);
+      const json = await fetchJson(`${config.API.BYBIT_RATIO}?category=linear&symbol=${config.SYMBOL}&period=5min&limit=1`, 2000);
       const item = json?.result?.list?.[0];
       if (!item) return null;
       const buy = Number(item.buyRatio);
       const sell = Number(item.sellRatio);
       return { longPct: buy, shortPct: sell, ratio: sell > 0 ? buy / sell : 0 };
-    } catch (e) { 
-      return null; 
+    } catch (e) {
+      return null;
     }
   }
 
   // ============================================
-  // MAIN MARKET DATA FETCH
+  // MAIN MARKET DATA ASSEMBLY
   // ============================================
 
   async function fetchMarketData() {
     try {
-      let priceData = null;
-      const priceUrl = `${config.API.CRYPTO_COMPARE}?fsym=BTC&tsym=USD&limit=2000`;
-
-      // Try direct first
-      try {
-        const res = await fetch(priceUrl);
-        if (res.ok) {
-          const json = await res.json();
-          if (json.Response === 'Success' && Array.isArray(json.Data?.Data)) {
-            priceData = json.Data.Data;
-          }
-        }
-      } catch (e) {
-        console.warn('[fetchMarketData] direct histoday failed', e);
-      }
-
-      // Fallback to proxy
-      if (!priceData) {
-        const json = await fetchJson(priceUrl);
-        if (json && json.Response === 'Success' && Array.isArray(json.Data?.Data)) {
-          priceData = json.Data.Data;
-        }
-      }
-
-      if (!priceData) {
-        console.error('[fetchMarketData] No price data from CryptoCompare');
+      const ohlcvResult = await fetchDailyOhlcv();
+      if (!ohlcvResult || !ohlcvResult.candles?.length) {
+        console.error('[fetchMarketData] All OHLCV providers failed');
         return null;
       }
 
-      // Fetch all supplementary data in parallel
+      const priceData = ohlcvResult.candles;
+
+      // Fetch fast direct-CORS supplementary datasets in parallel
       const [
-        fundingHistory,
-        lsHistory,
-        oiHistory,
+        fundingRes,
         fngHistory,
         gtHistory
       ] = await Promise.all([
         fetchFundingHistory(),
-        fetchLongShortHistory(),
-        fetchOpenInterestHistory(),
         fetchFearGreedHistory(),
-        fetchGoogleTrendsHistory(),
+        fetchGoogleTrendsHistory()
       ]);
 
+      const lsHistory = {};
+      const oiHistory = {};
+
+      const fundingHistory = fundingRes.history || {};
       const cleanData = [];
       const compositeRaw = [];
       const fngVals = [];
 
-      // Forward-fill variables for GT
       let lastGt = { bitcoin: null, buy: null, crash: null };
 
       priceData.forEach((d, i) => {
         if (Number.isFinite(d.close) && Number.isFinite(d.volumeto) && d.close > 0) {
           const dateStr = new Date(d.time * 1000).toISOString().split('T')[0];
 
-          // Daily funding
+          // Daily average funding rate
           let dailyFund = null;
-          if (fundingHistory[dateStr]) {
+          if (fundingHistory[dateStr]?.length) {
             const rates = fundingHistory[dateStr];
-            if (rates.length) {
-              dailyFund = rates.reduce((a, b) => a + b, 0) / rates.length;
-            }
+            dailyFund = rates.reduce((a, b) => a + b, 0) / rates.length;
           }
 
           // Long/short ratios
@@ -406,7 +577,7 @@
           const fearGreed = Number.isFinite(fng.fearGreed) ? fng.fearGreed : null;
           const fearGreedClass = fng.fearGreedClass || null;
 
-          // Google Trends (forward fill)
+          // Google Trends (weekly series forward-filled onto daily index)
           const gtExact = gtHistory[dateStr];
           if (gtExact) {
             if (Number.isFinite(gtExact.bitcoin)) lastGt.bitcoin = gtExact.bitcoin;
@@ -418,13 +589,14 @@
           const gtBuy = lastGt.buy;
           const gtCrash = lastGt.crash;
 
-          // GT composite: 0.5 * buy - 0.3 * crash + 0.2 * bitcoin
           let compositeVal = null;
-          if (gtBitcoin != null || gtBuy != null || gtCrash != null) {
+          if (gtBuy != null || gtCrash != null) {
             const b = gtBitcoin ?? 0;
             const buy = gtBuy ?? 0;
             const crash = gtCrash ?? 0;
             compositeVal = 0.5 * buy - 0.3 * crash + 0.2 * b;
+          } else if (gtBitcoin != null) {
+            compositeVal = gtBitcoin;
           }
 
           compositeRaw.push(compositeVal);
@@ -438,6 +610,7 @@
             low: d.low,
             close: d.close,
             volume: d.volumeto,
+            baseVolume: d.baseVolume || 0,
             fundingRate: dailyFund,
             globalLsRatio,
             topLsRatio,
@@ -452,12 +625,12 @@
             gtCrash,
             gtCompositeZ: null,
             fearGreedZ: null,
-            fgGtDivergence: null,
+            fgGtDivergence: null
           });
         }
       });
 
-      // Calculate sentiment z-scores
+      // Rolling 180-day sentiment Z-scores
       if (cleanData.length) {
         const compositeZ = utils.calculateRollingZScore(compositeRaw, 180);
         const fngZ = utils.calculateRollingZScore(fngVals, 180);
@@ -471,7 +644,7 @@
         });
       }
 
-      // Forward-fill other metrics + ΔOI
+      // Forward-fill daily derivatives series & compute ΔOI
       for (let i = 1; i < cleanData.length; i++) {
         const cur = cleanData[i];
         const prev = cleanData[i - 1];
@@ -496,7 +669,15 @@
         cleanData[0].oiChangePct = 0;
       }
 
-      return cleanData;
+      const sources = {
+        spot: ohlcvResult.source,
+        funding: fundingRes.source || 'Unavailable',
+        sentiment: Object.keys(fngHistory).length ? 'Alternative.me' : 'Unavailable',
+        trends: Object.keys(gtHistory).length ? 'Google Trends' : null,
+        positioning: Object.keys(lsHistory).length ? 'Binance Futures' : null
+      };
+
+      return { data: cleanData, sources };
     } catch (err) {
       console.error('[fetchMarketData] unexpected error', err);
       return null;
@@ -505,9 +686,11 @@
 
   // Export to namespace
   window.BTC.api = {
+    fetchDirectJson,
     fetchJson,
     fetchFundingHistory,
     fetchRealTimeFunding,
+    fetchPerpSnapshot,
     fetchGoogleTrendsHistory,
     fetchFearGreedHistory,
     fetchOpenInterestHistory,

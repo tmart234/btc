@@ -1,6 +1,8 @@
 /**
- * Bitcoin AI Analyst - Technical Analysis Module
- * Indicators, pattern detection, and trade setup calculations
+ * Bitcoin AI Analyst - Technical Analysis & Quantitative Engine
+ * Classical charting (structure, trendlines, formations, S/R, Fib, VPVR, oscillators)
+ * paired with modern quantitative/AI methods (robust log-regression, regime classification,
+ * multi-factor attribution, sentiment Z-scores, and systematic backtesting).
  */
 (function() {
   'use strict';
@@ -9,7 +11,7 @@
   const { config, utils } = window.BTC;
 
   // ============================================
-  // TECHNICAL INDICATORS
+  // CLASSICAL TECHNICAL INDICATORS
   // ============================================
 
   const calculateRSI = (prices, period = 14) => {
@@ -19,11 +21,14 @@
 
     for (let i = 1; i <= period; i++) {
       const diff = prices[i] - prices[i - 1];
-      if (diff >= 0) gains += diff; 
+      if (diff >= 0) gains += diff;
       else losses -= diff;
     }
     let avgGain = gains / period;
     let avgLoss = losses / period;
+
+    if (avgLoss === 0) rsi[period] = 100;
+    else rsi[period] = 100 - (100 / (1 + avgGain / avgLoss));
 
     for (let i = period + 1; i < prices.length; i++) {
       const diff = prices[i] - prices[i - 1];
@@ -44,17 +49,17 @@
     const n = data.length;
     const atrs = new Array(n).fill(0);
     let trSum = 0;
-    
+
     for (let i = 1; i <= period && i < n; i++) {
       const high = data[i].high;
       const low = data[i].low;
       const prevClose = data[i - 1].close;
       trSum += Math.max(high - low, Math.abs(high - prevClose), Math.abs(low - prevClose));
     }
-    
+
     let atr = trSum / period;
-    atrs[period] = atr;
-    
+    if (period < n) atrs[period] = atr;
+
     for (let i = period + 1; i < n; i++) {
       const high = data[i].high;
       const low = data[i].low;
@@ -69,11 +74,12 @@
     if (data.length === 0) return [];
     const k = 2 / (period + 1);
     const res = new Array(data.length).fill(null);
+    if (data.length < period) return res;
     let sum = 0;
-    
+
     for (let i = 0; i < period; i++) sum += data[i];
     res[period - 1] = sum / period;
-    
+
     for (let i = period; i < data.length; i++) {
       res[i] = data[i] * k + res[i - 1] * (1 - k);
     }
@@ -84,17 +90,11 @@
     if (data.length < period) return new Array(data.length).fill(null);
     const res = new Array(data.length).fill(null);
     let sum = 0;
-    
+
     for (let i = 0; i < data.length; i++) {
       sum += data[i];
       if (i >= period) sum -= data[i - period];
       if (i >= period - 1) res[i] = sum / period;
-    }
-    
-    for (let i = 1; i < res.length; i++) {
-      if (res[i] === null && res[i - 1] !== null && i > data.length - period) {
-        res[i] = res[i - 1];
-      }
     }
     return res;
   };
@@ -105,44 +105,44 @@
     const macdLine = prices.map((_, i) =>
       (fastEMA[i] !== null && slowEMA[i] !== null) ? fastEMA[i] - slowEMA[i] : 0
     );
-    
+
     const validMacdStart = slow - 1;
     const validMacdValues = macdLine.slice(validMacdStart);
     const validSignalValues = calculateEMA(validMacdValues, signal);
     const signalLine = new Array(prices.length).fill(0);
-    
+
     for (let i = 0; i < validSignalValues.length; i++) {
       signalLine[i + validMacdStart] = validSignalValues[i] || 0;
     }
-    
-    return macdLine.map((m, i) => ({ 
-      macd: m, 
-      signal: signalLine[i], 
-      histogram: m - signalLine[i] 
+
+    return macdLine.map((m, i) => ({
+      macd: m,
+      signal: signalLine[i],
+      histogram: m - signalLine[i]
     }));
   };
 
   const calculateADX = (data, period = 14) => {
     if (data.length < period * 2) {
-      return { adx: 0, diPlus: 0, diMinus: 0, adxSeries: [], slope: 0 };
+      return { adx: 0, diPlus: 0, diMinus: 0, adxSeries: new Array(data.length).fill(0), slope: 0 };
     }
-    
-    let tr = [], dmPlus = [], dmMinus = [];
-    
+
+    const tr = [], dmPlus = [], dmMinus = [];
+
     for (let i = 1; i < data.length; i++) {
       const high = data[i].high;
       const low = data[i].low;
       const prevClose = data[i - 1].close;
       tr.push(Math.max(high - low, Math.abs(high - prevClose), Math.abs(low - prevClose)));
-      
+
       const upMove = data[i].high - data[i - 1].high;
       const downMove = data[i - 1].low - data[i].low;
       dmPlus.push((upMove > downMove && upMove > 0) ? upMove : 0);
       dmMinus.push((downMove > upMove && downMove > 0) ? downMove : 0);
     }
-    
+
     const smooth = (arr, per) => {
-      let res = [];
+      const res = [];
       let sum = 0;
       for (let i = 0; i < per; i++) sum += arr[i];
       res.push(sum);
@@ -151,32 +151,32 @@
       }
       return res;
     };
-    
+
     const str = smooth(tr, period);
     const spdm = smooth(dmPlus, period);
     const smdm = smooth(dmMinus, period);
-    let dx = [];
-    
+    const dx = [];
+
     for (let i = 0; i < str.length; i++) {
       const sum = spdm[i] + smdm[i];
       dx.push(sum === 0 ? 0 : 100 * Math.abs((spdm[i] - smdm[i]) / sum));
     }
-    
-    let adx = [];
+
+    const adx = [];
     let adxSum = 0;
     for (let i = 0; i < period; i++) adxSum += dx[i];
     adx.push(adxSum / period);
-    
+
     for (let i = period; i < dx.length; i++) {
       adx.push((adx[adx.length - 1] * (period - 1) + dx[i]) / period);
     }
 
     const offset = data.length - adx.length;
-    const adxSeries = new Array(offset).fill(0).concat(adx);
+    const adxSeries = new Array(offset).fill(null).concat(adx);
     const slope = adx.length > 5 ? adx[adx.length - 1] - adx[adx.length - 5] : 0;
     const last = str.length - 1;
     const denom = str[last] || 1e-9;
-    
+
     return {
       adx: adx[adx.length - 1],
       diPlus: 100 * (spdm[last] / denom),
@@ -187,35 +187,72 @@
   };
 
   // ============================================
-  // VOLUME PROFILE
+  // VOLUME PROFILE (VPVR + POC + VALUE AREA)
   // ============================================
 
-  const calculateVolumeProfile = (data, buckets = 24) => {
+  const calculateVolumeProfile = (data, buckets = 28) => {
     if (!data || data.length === 0) return [];
     const minPrice = Math.min(...data.map(d => d.low));
     const maxPrice = Math.max(...data.map(d => d.high));
     const step = (maxPrice - minPrice) / buckets || 1;
-    
+
     const profile = Array.from({ length: buckets }, (_, i) => ({
       priceStart: minPrice + i * step,
       priceEnd: minPrice + (i + 1) * step,
       volume: 0,
-      mid: (minPrice + i * step + minPrice + (i + 1) * step) / 2
+      mid: minPrice + (i + 0.5) * step
     }));
-    
+
     data.forEach(d => {
       const price = (d.close + d.high + d.low) / 3;
-      const bucketIndex = Math.min(Math.floor((price - minPrice) / step), buckets - 1);
-      if (bucketIndex >= 0) profile[bucketIndex].volume += d.volume;
+      const bucketIndex = Math.min(Math.max(Math.floor((price - minPrice) / step), 0), buckets - 1);
+      profile[bucketIndex].volume += d.volume;
     });
-    
+
     return profile;
+  };
+
+  const analyzeVolumeProfile = (profile) => {
+    if (!Array.isArray(profile) || !profile.length) return null;
+    let pocIdx = 0;
+    let totalVol = 0;
+    profile.forEach((b, idx) => {
+      totalVol += b.volume;
+      if (b.volume > profile[pocIdx].volume) pocIdx = idx;
+    });
+
+    // 70% Value Area expanding around POC
+    const targetVol = totalVol * 0.70;
+    let accVol = profile[pocIdx].volume;
+    let lowIdx = pocIdx;
+    let highIdx = pocIdx;
+
+    while (accVol < targetVol && (lowIdx > 0 || highIdx < profile.length - 1)) {
+      const belowVol = lowIdx > 0 ? profile[lowIdx - 1].volume : -1;
+      const aboveVol = highIdx < profile.length - 1 ? profile[highIdx + 1].volume : -1;
+      if (aboveVol >= belowVol && highIdx < profile.length - 1) {
+        highIdx++;
+        accVol += profile[highIdx].volume;
+      } else if (lowIdx > 0) {
+        lowIdx--;
+        accVol += profile[lowIdx].volume;
+      } else {
+        break;
+      }
+    }
+
+    return {
+      poc: utils.smartRound(profile[pocIdx].mid),
+      vah: utils.smartRound(profile[highIdx].priceEnd),
+      val: utils.smartRound(profile[lowIdx].priceStart),
+      maxVolume: profile[pocIdx].volume
+    };
   };
 
   const getVolumeStrength = (price, profile) => {
     if (!profile || !profile.length) return 1;
     const bucket = profile.find(p => price >= p.priceStart && price <= p.priceEnd);
-    if (!bucket) return 1;
+    if (!bucket) return 0.5;
     const maxVol = Math.max(...profile.map(p => p.volume));
     return maxVol > 0 ? bucket.volume / maxVol : 1;
   };
@@ -224,7 +261,7 @@
     if (!Array.isArray(vp) || vp.length === 0) return null;
     const sortedVp = [...vp].sort((a, b) => b.volume - a.volume);
     const threshold = sortedVp[Math.floor(sortedVp.length * 0.3)]?.volume || 0;
-    
+
     if (type === 'below') {
       const supports = sortedVp
         .filter(n => n.volume >= threshold && n.priceEnd < price)
@@ -239,78 +276,94 @@
   };
 
   // ============================================
-  // PATTERN DETECTION
+  // CLASSICAL PATTERNS, DOW STRUCTURE & TRENDLINES
   // ============================================
 
   const findPatterns = (data, windowSize) => {
     const len = data.length;
     const highs = [], lows = [];
-    
+
     for (let i = windowSize; i < len - windowSize; i++) {
       const current = data[i];
       let isHigh = true, isLow = true;
-      
+
       for (let j = 1; j <= windowSize; j++) {
         if (!data[i - j] || !data[i + j]) continue;
         if (data[i - j].high > current.high || data[i + j].high > current.high) isHigh = false;
         if (data[i - j].low < current.low || data[i + j].low < current.low) isLow = false;
       }
-      
+
       if (isHigh) highs.push({ ...current, type: 'resistance', localIndex: i });
       if (isLow) lows.push({ ...current, type: 'support', localIndex: i });
     }
 
     const clusterPivots = (pivots, tolerance, type) => {
       if (pivots.length === 0) return [];
-      const sorted = [...pivots].sort((a, b) => 
+      const sorted = [...pivots].sort((a, b) =>
         type === 'high' ? a.high - b.high : a.low - b.low
       );
-      
+
       const clusters = [];
       let curr = [sorted[0]];
-      
+
       for (let i = 1; i < sorted.length; i++) {
         const val = type === 'high' ? sorted[i].high : sorted[i].low;
         const prevVal = type === 'high' ? curr[curr.length - 1].high : curr[curr.length - 1].low;
         if ((val - prevVal) / prevVal < tolerance) {
           curr.push(sorted[i]);
-        } else { 
-          clusters.push(curr); 
-          curr = [sorted[i]]; 
+        } else {
+          clusters.push(curr);
+          curr = [sorted[i]];
         }
       }
       clusters.push(curr);
-      
+
       return clusters.map(c => {
-        const avgPrice = Math.round(c.reduce((s, x) => s + (type === 'high' ? x.high : x.low), 0) / c.length);
+        const avgPrice = utils.smartRound(
+          c.reduce((s, x) => s + (type === 'high' ? x.high : x.low), 0) / c.length
+        );
         let score = 0;
         c.forEach(p => { score += (len - p.localIndex) < (len * 0.15) ? 3 : 1; });
-        return { 
-          price: avgPrice, 
-          strength: score + c.length, 
-          type, 
-          minIndex: Math.min(...c.map(p => p.localIndex)) 
+        return {
+          price: avgPrice,
+          touches: c.length,
+          strength: score + c.length,
+          type,
+          minIndex: Math.min(...c.map(p => p.localIndex))
         };
       }).sort((a, b) => b.strength - a.strength);
     };
 
-    let resLine = null, supLine = null;
-    
-    const majorHighs = highs.filter((h, idx) => {
+    const rawMajorHighs = highs.filter((h, idx) => {
       const prev = highs[idx - 1];
       const next = highs[idx + 1];
       if (!prev || !next) return false;
       return h.high >= prev.high && h.high >= next.high;
     });
-    
-    const majorLows = lows.filter((l, idx) => {
+
+    const rawMajorLows = lows.filter((l, idx) => {
       const prev = lows[idx - 1];
       const next = lows[idx + 1];
       if (!prev || !next) return false;
       return l.low <= prev.low && l.low <= next.low;
     });
 
-    // Robust multi-pivot lines
+    // If major filter is too sparse on short windows, fall back to spaced swings
+    const selectedHighs = rawMajorHighs.length >= 2 ? rawMajorHighs : highs.slice(-6);
+    const selectedLows = rawMajorLows.length >= 2 ? rawMajorLows : lows.slice(-6);
+
+    // Annotate Dow Theory market structure labels (HH / LH / HL / LL)
+    const majorHighs = selectedHighs.map((h, idx) => ({
+      ...h,
+      dowTag: idx === 0 ? null : (h.high >= selectedHighs[idx - 1].high ? 'HH' : 'LH')
+    }));
+
+    const majorLows = selectedLows.map((l, idx) => ({
+      ...l,
+      dowTag: idx === 0 ? null : (l.low >= selectedLows[idx - 1].low ? 'HL' : 'LL')
+    }));
+
+    // Robust multi-pivot trendlines
     const atrSeries = calculateATRSeries(data, 14);
     const lastAtr = atrSeries[atrSeries.length - 1] || (data[len - 1]?.close * 0.01) || 0;
     const baseTolerance = Math.max(lastAtr, (data[len - 1]?.close || 0) * 0.005);
@@ -348,7 +401,7 @@
       });
       const rms = Math.sqrt(residuals.reduce((s, r) => s + r * r, 0) / residuals.length);
       const maxDist = Math.max(baseTolerance, rms * 1.5);
-      const filtered = sample.filter((p, idx) => Math.abs(residuals[idx]) <= maxDist);
+      const filtered = sample.filter((_, idx) => Math.abs(residuals[idx]) <= maxDist);
       if (filtered.length < 3) return null;
 
       fit = weightedRegression(filtered, priceKey);
@@ -385,10 +438,10 @@
     };
 
     const slopeTolerance = 5000;
-    resLine = validateLine(buildRobustLine(majorHighs, 'high'), 'high', 'res');
-    supLine = validateLine(buildRobustLine(majorLows, 'low'), 'low', 'sup');
+    let resLine = validateLine(buildRobustLine(majorHighs, 'high'), 'high', 'res');
+    let supLine = validateLine(buildRobustLine(majorLows, 'low'), 'low', 'sup');
 
-    // Fallback to 2-point lines
+    // Fallback to 2-point classical trendlines
     if (!resLine && majorHighs.length >= 2) {
       const p2 = majorHighs[majorHighs.length - 1];
       const p1 = majorHighs[majorHighs.length - 2];
@@ -399,7 +452,7 @@
         }
       }
     }
-    
+
     if (!supLine && majorLows.length >= 2) {
       const p2 = majorLows[majorLows.length - 1];
       const p1 = majorLows[majorLows.length - 2];
@@ -422,8 +475,95 @@
     };
   };
 
+  const classifyMarketStructure = (majorHighs, majorLows, sma50, sma200) => {
+    const lastHigh = [...majorHighs].reverse().find(h => h.dowTag);
+    const lastLow = [...majorLows].reverse().find(l => l.dowTag);
+    const hTag = lastHigh?.dowTag || null;
+    const lTag = lastLow?.dowTag || null;
+
+    let label = 'Consolidation';
+    let bias = 'neutral';
+
+    if (hTag === 'HH' && lTag === 'HL') {
+      label = 'Bullish (HH / HL)';
+      bias = 'bullish';
+    } else if (hTag === 'LH' && lTag === 'LL') {
+      label = 'Bearish (LH / LL)';
+      bias = 'bearish';
+    } else if (hTag === 'HH' && lTag === 'LL') {
+      label = 'Broadening / Volatile';
+      bias = 'neutral';
+    } else if (hTag === 'LH' && lTag === 'HL') {
+      label = 'Coiling (LH / HL)';
+      bias = 'neutral';
+    } else if (hTag === 'HH' || lTag === 'HL') {
+      label = `Developing Bull (${hTag || lTag})`;
+      bias = 'bullish';
+    } else if (hTag === 'LH' || lTag === 'LL') {
+      label = `Developing Bear (${hTag || lTag})`;
+      bias = 'bearish';
+    }
+
+    let maCross = 'Neutral';
+    if (Number.isFinite(sma50) && Number.isFinite(sma200)) {
+      maCross = sma50 >= sma200 ? 'Golden Cross (50 > 200)' : 'Death Cross (50 < 200)';
+    }
+
+    return { label, bias, hTag, lTag, maCross };
+  };
+
+  const classifyFormation = (resLine, supLine, spanBars, currentPrice) => {
+    const bars = Math.max(spanBars || 90, 20);
+    const refPrice = currentPrice || 50000;
+    // A trendline moving less than 4% over the active window is considered horizontal
+    const flatPct = 0.04;
+    const rTouches = resLine?.touches || 0;
+    const sTouches = supLine?.touches || 0;
+
+    const norm = (line) => line ? (line.slope * bars) / refPrice : 0;
+    const rMove = norm(resLine);
+    const sMove = norm(supLine);
+
+    if (!resLine && !supLine) {
+      return { name: 'Horizontal Range', resTouches: 0, supTouches: 0 };
+    }
+    if (resLine && !supLine) {
+      return {
+        name: rMove < -flatPct ? 'Descending Resistance' : rMove > flatPct ? 'Rising Resistance' : 'Horizontal Ceiling',
+        resTouches: rTouches,
+        supTouches: 0
+      };
+    }
+    if (!resLine && supLine) {
+      return {
+        name: sMove > flatPct ? 'Rising Support' : sMove < -flatPct ? 'Falling Support' : 'Horizontal Base',
+        resTouches: 0,
+        supTouches: sTouches
+      };
+    }
+
+    const rFlat = Math.abs(rMove) <= flatPct;
+    const sFlat = Math.abs(sMove) <= flatPct;
+
+    let name = 'Price Channel';
+    if (rFlat && sMove > flatPct) name = 'Ascending Triangle';
+    else if (sFlat && rMove < -flatPct) name = 'Descending Triangle';
+    else if (rMove < -flatPct && sMove > flatPct) name = 'Symmetrical Triangle';
+    else if (rMove > flatPct && sMove > flatPct) {
+      name = sMove > rMove * 1.25 ? 'Rising Wedge' : 'Ascending Channel';
+    } else if (rMove < -flatPct && sMove < -flatPct) {
+      name = rMove < sMove * 1.25 ? 'Falling Wedge' : 'Descending Channel';
+    } else if (rMove > flatPct && sMove < -flatPct) {
+      name = 'Broadening Formation';
+    } else {
+      name = 'Horizontal Range';
+    }
+
+    return { name, resTouches: rTouches, supTouches: sTouches };
+  };
+
   // ============================================
-  // FIBONACCI ANALYSIS
+  // FIBONACCI RETRACEMENT ANALYSIS
   // ============================================
 
   const findFibSwing = (data, patterns, trend) => {
@@ -436,7 +576,6 @@
     const highs = (patterns && patterns.majorHighs) || [];
     const lows = (patterns && patterns.majorLows) || [];
 
-    // Pivot-based swing
     if (dir === 'up' && highs.length && lows.length) {
       const lastHigh = highs[highs.length - 1];
       let anchorLow = null;
@@ -446,13 +585,13 @@
           break;
         }
       }
-      if (anchorLow) {
+      if (anchorLow && lastHigh.high > anchorLow.low) {
         return {
           dir: 'up',
           swingHigh: lastHigh.high,
           swingLow: anchorLow.low,
           startIndex: anchorLow.localIndex,
-          endIndex: lastHigh.localIndex,
+          endIndex: lastHigh.localIndex
         };
       }
     }
@@ -466,20 +605,19 @@
           break;
         }
       }
-      if (anchorHigh) {
+      if (anchorHigh && anchorHigh.high > lastLow.low) {
         return {
           dir: 'down',
           swingHigh: anchorHigh.high,
           swingLow: lastLow.low,
           startIndex: anchorHigh.localIndex,
-          endIndex: lastLow.localIndex,
+          endIndex: lastLow.localIndex
         };
       }
     }
 
-    // Fallback: last ~120 bars
     const lookback = Math.min(120, len);
-    let start = len - lookback;
+    const start = len - lookback;
     let maxIdx = start;
     let minIdx = start;
 
@@ -489,14 +627,14 @@
     }
 
     if (maxIdx === minIdx) return { dir: 'none' };
-    
+
     if (maxIdx > minIdx) {
       return {
         dir: 'up',
         swingHigh: data[maxIdx].high,
         swingLow: data[minIdx].low,
         startIndex: minIdx,
-        endIndex: maxIdx,
+        endIndex: maxIdx
       };
     } else {
       return {
@@ -504,7 +642,7 @@
         swingHigh: data[maxIdx].high,
         swingLow: data[minIdx].low,
         startIndex: maxIdx,
-        endIndex: minIdx,
+        endIndex: minIdx
       };
     }
   };
@@ -513,17 +651,20 @@
     if (!swing || swing.dir === 'none') return [];
     const diff = swing.swingHigh - swing.swingLow;
     if (diff <= 0) return [];
-    
+
     return config.FIB_LEVELS.map((ratio) => ({
       ratio,
-      price: swing.dir === 'up'
-        ? swing.swingHigh - diff * ratio
-        : swing.swingLow + diff * ratio,
+      label: `${(ratio * 100).toFixed(1)}%`,
+      price: utils.smartRound(
+        swing.dir === 'up'
+          ? swing.swingHigh - diff * ratio
+          : swing.swingLow + diff * ratio
+      )
     }));
   };
 
   // ============================================
-  // TRADE SETUP CALCULATION
+  // TRADE SETUPS & BUY / SELL / HOLD VERDICT
   // ============================================
 
   const calculateTradeSetups = (
@@ -531,11 +672,10 @@
     macdData, regime, vp, derivatives, timeframe, fundingRealTime,
     trendLines, trendFilter
   ) => {
-    // Get timeframe-specific ATR cap
     const tfConfig = config.TIMEFRAMES[timeframe] || config.TIMEFRAMES.medium;
     const atrCap = tfConfig.atrCap || 0.05;
     const effectiveAtr = Math.min(atr, currentPrice * atrCap);
-    
+
     const liqSupport = findLiquidityLevel(vp, currentPrice, 'below');
     const liqRes = findLiquidityLevel(vp, currentPrice, 'above');
 
@@ -546,18 +686,14 @@
       formationSup = anchor + trendLines.supLine.slope * (idx - trendLines.supLine.p1.localIndex);
     }
 
-    // Regime-based ATR multipliers
     let stopMult, targetMult;
     if (regime === 'STRONG_TREND') {
-      // Wider stops, bigger targets in strong trends
       stopMult = 2.5;
       targetMult = 4.0;
     } else if (regime === 'TRENDING') {
-      // Standard
       stopMult = 2.0;
       targetMult = 3.0;
     } else {
-      // Ranging - tighter stops, smaller targets (mean reversion)
       stopMult = 1.5;
       targetMult = 2.0;
     }
@@ -583,8 +719,10 @@
       entry: currentPrice,
       stop: utils.smartRound(lStop),
       target: utils.smartRound(lTarget),
+      riskPct: currentPrice > 0 ? riskLong / currentPrice : 0,
+      rewardPct: currentPrice > 0 ? rewardLong / currentPrice : 0,
       rr: riskLong > 0 ? rewardLong / riskLong : 0,
-      note: formationSup ? "Trend Line Support" : (liqSupport ? "Liquidity Zone" : "Vol Stop")
+      note: formationSup ? 'Trendline Support' : (liqSupport ? 'VPVR Liquidity' : 'ATR Volatility Stop')
     };
 
     // SHORT setup
@@ -605,65 +743,104 @@
       entry: currentPrice,
       stop: utils.smartRound(sStop),
       target: utils.smartRound(sTarget),
+      riskPct: currentPrice > 0 ? riskShort / currentPrice : 0,
+      rewardPct: currentPrice > 0 ? rewardShort / currentPrice : 0,
       rr: rrShort,
-      note: liqRes ? "Liquidity Zone" : "Vol Stop"
+      note: liqRes ? 'VPVR Liquidity' : 'ATR Volatility Stop'
     };
 
-    let recommendation = "WAIT";
+    // Map into clear BUY / SELL / HOLD recommendation with auditable risk gates
     const isBullish = trendFilter !== null ? currentPrice > trendFilter : score > 0;
-    
-    // Timeframe-specific score thresholds
-    const tfThreshold = timeframe === 'short' ? 15 : timeframe === 'long' ? 25 : 20;
+    const tfThreshold = tfConfig.threshold || (timeframe === 'short' ? 15 : timeframe === 'long' ? 25 : 20);
+
+    let action = 'HOLD';
+    let qualifier = 'Neutral Balance';
 
     if (isBullish) {
-      if (score > tfThreshold) recommendation = "LONG";
-      else if (score > 0) recommendation = "WAIT (Weak Bull)";
-      else recommendation = "WAIT";
+      if (score >= tfThreshold) {
+        action = 'BUY';
+        qualifier = score >= tfThreshold + 25 ? 'High Conviction Trend' : 'Trend Aligned';
+      } else if (score > 0) {
+        action = 'HOLD';
+        qualifier = 'Mild Bull · Below Threshold';
+      } else {
+        action = 'HOLD';
+        qualifier = 'Bull MA / Soft Momentum';
+      }
     } else {
-      if (score < -tfThreshold) recommendation = "SHORT";
-      else if (score < 0) recommendation = "WAIT (Weak Bear)";
-      else recommendation = "WAIT";
+      if (score <= -tfThreshold) {
+        action = 'SELL';
+        qualifier = score <= -(tfThreshold + 25) ? 'High Conviction Bear' : 'Downtrend Confirmed';
+      } else if (score < 0) {
+        action = 'HOLD';
+        qualifier = 'Mild Bear · Below Threshold';
+      } else {
+        action = 'HOLD';
+        qualifier = 'Bear MA / Oversold Bounce';
+      }
     }
 
+    // Classical support trendline break gate
     if (formationSup && currentPrice < formationSup) {
-      if (recommendation === "LONG") recommendation = "WAIT (Trend Broken)";
-      else if (score < 0) recommendation = "SHORT (Breakdown)";
+      if (action === 'BUY') {
+        action = 'HOLD';
+        qualifier = 'Support Trend Broken';
+      } else if (score < -10) {
+        action = 'SELL';
+        qualifier = 'Trendline Breakdown';
+      }
     }
 
-    // Derivatives-based adjustments
+    // Derivatives smart-money divergence gate
     if (derivatives && derivatives.binanceTop && derivatives.binanceGlobal) {
       const smartMoneyDelta = (derivatives.binanceTop.positions.longPct || 0) -
-                               (derivatives.binanceGlobal.longPct || 0);
-      if (smartMoneyDelta < -0.05 && recommendation.includes("LONG")) {
-        recommendation = "WAIT (Whales Shorting)";
+                              (derivatives.binanceGlobal.longPct || 0);
+      if (smartMoneyDelta < -0.05 && action === 'BUY') {
+        action = 'HOLD';
+        qualifier = 'Whale Divergence Gate';
       }
-      if (smartMoneyDelta > 0.05 && recommendation.includes("SHORT")) {
-        recommendation = "WAIT (Whales Longing)";
-      }
-    }
-
-    // Funding-based adjustments
-    if (fundingRealTime && fundingRealTime.rate) {
-      if (fundingRealTime.rate > 0.0005 && recommendation.includes("LONG")) {
-        recommendation = "WAIT (High Funding)";
+      if (smartMoneyDelta > 0.05 && action === 'SELL') {
+        action = 'HOLD';
+        qualifier = 'Whales Accumulating';
       }
     }
 
-    // R:R filter
-    if (recommendation === "LONG" && bestLong.rr < 1.5) recommendation = "WAIT (Bad R:R)";
-    else if (recommendation === "SHORT" && bestShort.rr < 1.5) recommendation = "WAIT (Bad R:R)";
+    // Funding crowding gate
+    if (fundingRealTime && Number.isFinite(fundingRealTime.rate)) {
+      if (fundingRealTime.rate > 0.0005 && action === 'BUY') {
+        action = 'HOLD';
+        qualifier = 'Elevated Funding Gate';
+      }
+    }
+
+    // Risk-to-Reward gate
+    if (action === 'BUY' && bestLong.rr < 1.35) {
+      action = 'HOLD';
+      qualifier = `R:R Filtered (${bestLong.rr.toFixed(1)}R)`;
+    } else if (action === 'SELL' && bestShort.rr < 1.35) {
+      action = 'HOLD';
+      qualifier = `R:R Filtered (${bestShort.rr.toFixed(1)}R)`;
+    }
+
+    const absScore = Math.abs(score);
+    const conviction = action === 'HOLD'
+      ? 'CAUTIOUS'
+      : absScore >= tfThreshold + 25 ? 'HIGH' : 'MODERATE';
 
     return {
       long: bestLong,
       short: bestShort,
-      recommendation,
+      action,
+      qualifier,
+      conviction,
+      recommendation: `${action} (${qualifier})`,
       nearestSup: liqSupport,
       nearestRes: liqRes
     };
   };
 
   // ============================================
-  // BACKTESTING
+  // SYSTEMATIC BACKTEST ENGINE
   // ============================================
 
   const runBacktest = (data, signals, atrArray, days, regime) => {
@@ -671,7 +848,6 @@
     let grossWinR = 0;
     let grossLossR = 0;
 
-    // Regime-based multipliers (should match calculateTradeSetups)
     let stopMult, targetMult;
     if (regime === 'STRONG_TREND') {
       stopMult = 2.5;
@@ -685,18 +861,22 @@
     }
 
     const equityCurve = [{ trade: 0, equity: 100 }];
+    const tradeLog = [];
+
     const uniqueSignals = signals
       .filter((v, i, a) => a.findIndex(t => (t.localIndex === v.localIndex && t.type === v.type)) === i)
       .sort((a, b) => a.localIndex - b.localIndex);
+
+    const actualRR = targetMult / stopMult;
 
     uniqueSignals.forEach((sig, idx) => {
       const atr = Math.max(atrArray[sig.localIndex] || (sig.price * 0.05), sig.price * 0.01);
       const effectiveAtr = Math.min(atr, sig.price * 0.05);
 
-      let stop = sig.type === 'buy'
+      const stop = sig.type === 'buy'
         ? sig.price - stopMult * effectiveAtr
         : sig.price + stopMult * effectiveAtr;
-      let target = sig.type === 'buy'
+      const target = sig.type === 'buy'
         ? sig.price + targetMult * effectiveAtr
         : sig.price - targetMult * effectiveAtr;
 
@@ -715,30 +895,40 @@
         }
       }
 
-      // Calculate actual R based on regime
-      const actualRR = targetMult / stopMult;
       const prevEquity = equityCurve[equityCurve.length - 1].equity;
-      const riskPct = 0.02; // 2% risk per trade
-      
+      const riskPct = 0.02;
+      let rResult = 0;
+
       if (result === 'win') {
         wins++;
         grossWinR += actualRR;
-        equityCurve.push({ trade: idx + 1, equity: prevEquity * (1 + riskPct * actualRR) });
+        rResult = actualRR;
+        equityCurve.push({ trade: idx + 1, equity: Number((prevEquity * (1 + riskPct * actualRR)).toFixed(2)) });
       } else if (result === 'loss') {
         losses++;
         grossLossR += 1.0;
-        equityCurve.push({ trade: idx + 1, equity: prevEquity * (1 - riskPct) });
+        rResult = -1.0;
+        equityCurve.push({ trade: idx + 1, equity: Number((prevEquity * (1 - riskPct)).toFixed(2)) });
       } else {
         equityCurve.push({ trade: idx + 1, equity: prevEquity });
       }
+
+      tradeLog.push({
+        date: data[sig.localIndex]?.date || '',
+        type: sig.type,
+        label: sig.label,
+        price: sig.price,
+        outcome: result,
+        rResult
+      });
     });
 
+    const resolved = wins + losses;
     const total = uniqueSignals.length;
-    const winRate = total > 0 ? wins / total : 0;
-    const avgRR = grossWinR / (wins || 1);
-    const profitFactor = grossLossR > 0 ? grossWinR / grossLossR : (grossWinR > 0 ? 100 : 0);
-    
-    // Proper Kelly: f = (p * b - q) / b where p=winRate, q=1-p, b=avgRR
+    const winRate = resolved > 0 ? wins / resolved : 0;
+    const avgRR = wins > 0 ? grossWinR / wins : actualRR;
+    const profitFactor = grossLossR > 0 ? grossWinR / grossLossR : (grossWinR > 0 ? 9.99 : 0);
+    const expectancy = resolved > 0 ? (grossWinR - grossLossR) / resolved : 0;
     const kelly = avgRR > 0 ? (winRate * avgRR - (1 - winRate)) / avgRR : 0;
 
     let reliability = 'LOW';
@@ -748,12 +938,539 @@
     return {
       wins,
       losses,
-      total: uniqueSignals.length,
+      timeouts: total - resolved,
+      total,
       winRate: winRate * 100,
       profitFactor,
+      expectancy,
       kelly: Math.max(0, kelly * 100),
       equityCurve,
-      reliability
+      reliability,
+      recentTrades: tradeLog.slice(-6).reverse()
+    };
+  };
+
+  // ============================================
+  // DYNAMIC AI ANALYST THESIS GENERATOR
+  // ============================================
+
+  const generateAnalystBrief = ({
+    current, tfConfig, structure, formation, currentTrendFilter,
+    smartSupports, smartResistances, regression, regime, adx,
+    velocity, rsi, lastFgZ, lastGtZ, fundingStats, fundingExtreme,
+    tradeSetups, vpStats
+  }) => {
+    const maRelation = Number.isFinite(currentTrendFilter)
+      ? `${current >= currentTrendFilter ? 'above' : 'below'} its ${tfConfig.maLabel} (${utils.formatPrice(currentTrendFilter)})`
+      : 'tracking baseline moving averages';
+
+    const nearSup = smartSupports.find(s => s.price < current) || smartSupports[0];
+    const nearRes = smartResistances.find(r => r.price > current) || smartResistances[0];
+
+    const classicalParts = [
+      `Price sits ${maRelation} within a ${structure.label} structure (${formation.name}).`
+    ];
+    if (nearSup && nearRes) {
+      classicalParts.push(`Key range framed by ${utils.formatPrice(nearSup.price)} support and ${utils.formatPrice(nearRes.price)} resistance${vpStats?.poc ? `, with VPVR POC at ${utils.formatPrice(vpStats.poc)}` : ''}.`);
+    }
+
+    const zStr = Number.isFinite(regression.zDistance)
+      ? `${regression.zDistance >= 0 ? '+' : ''}${regression.zDistance.toFixed(2)}σ`
+      : '0.0σ';
+    const quantParts = [
+      `Trading ${zStr} vs. robust log-regression fair value (${utils.formatPrice(regression.fairValue)}, R² ${(regression.rSquared * 100).toFixed(0)}%) in a ${regime.replace('_', ' ').toLowerCase()} regime (ADX ${adx.toFixed(0)}, ${velocity.toLowerCase()}).`
+    ];
+    if (Number.isFinite(lastFgZ)) {
+      const sentMood = lastFgZ <= -1.2 ? 'contrarian fear zone' : lastFgZ >= 1.2 ? 'elevated greed zone' : 'neutral sentiment band';
+      quantParts.push(`Fear & Greed Z at ${lastFgZ.toFixed(2)} (${sentMood})${fundingStats ? `; funding at ${fundingStats.percentile.toFixed(0)}th pct (${fundingExtreme.label})` : ''}.`);
+    } else if (fundingStats) {
+      quantParts.push(`Perpetual funding sits at the ${fundingStats.percentile.toFixed(0)}th historical percentile (${fundingExtreme.label}).`);
+    }
+
+    let execText = '';
+    if (tradeSetups.action === 'BUY') {
+      execText = `Active BUY setup (${tradeSetups.qualifier}): Target ${utils.formatPrice(tradeSetups.long.target)} against stop ${utils.formatPrice(tradeSetups.long.stop)} (${tradeSetups.long.rr.toFixed(1)}R, ${tradeSetups.long.note}).`;
+    } else if (tradeSetups.action === 'SELL') {
+      execText = `Active SELL setup (${tradeSetups.qualifier}): Downside target ${utils.formatPrice(tradeSetups.short.target)} with invalidation above ${utils.formatPrice(tradeSetups.short.stop)} (${tradeSetups.short.rr.toFixed(1)}R).`;
+    } else {
+      const longR = tradeSetups.long.rr.toFixed(1);
+      const shortR = tradeSetups.short.rr.toFixed(1);
+      execText = `HOLD (${tradeSetups.qualifier}): Stand aside until price reclaims ${nearRes ? utils.formatPrice(nearRes.price) : 'resistance'} (Long ${longR}R) or loses ${nearSup ? utils.formatPrice(nearSup.price) : 'support'} (Short ${shortR}R).`;
+    }
+
+    return [
+      { lens: 'classical', tag: 'Classical TA', text: classicalParts.join(' ') },
+      { lens: 'quant', tag: 'AI / Quant', text: quantParts.join(' ') },
+      { lens: 'risk', tag: 'Execution', text: execText }
+    ];
+  };
+
+  // ============================================
+  // FULL MULTI-LENS TIMEFRAME ANALYZER
+  // ============================================
+
+  const analyzeTimeframe = (data, tfConfig, derivatives, fundingRealTime, perpSnapshot) => {
+    const timeframeName = tfConfig.key;
+    const closePrices = data.map(d => d.close);
+    const rsiFull = calculateRSI(closePrices, tfConfig.rsi);
+    const macdFull = calculateMACD(closePrices);
+    const atrFull = calculateATRSeries(data, 14);
+    const sma50Full = calculateSMA(closePrices, 50);
+    const sma200Full = calculateSMA(closePrices, 200);
+    const ema9Full = calculateEMA(closePrices, 9);
+    const { adx: adxVal, diPlus, diMinus, slope: adxSlope, adxSeries: adxFull } = calculateADX(data, 14);
+
+    const sliceStartIndex = Math.max(0, data.length - tfConfig.days);
+    const slice = data.slice(sliceStartIndex);
+    if (!slice.length) return null;
+
+    const rsiSlice = rsiFull.slice(sliceStartIndex);
+    const adxSlice = adxFull.slice(sliceStartIndex);
+    const macdSlice = macdFull.slice(sliceStartIndex);
+    const atrSlice = atrFull.slice(sliceStartIndex);
+    const ema9Slice = ema9Full.slice(sliceStartIndex);
+    const sma50Slice = sma50Full.slice(sliceStartIndex);
+    const sma200Slice = sma200Full.slice(sliceStartIndex);
+
+    const rsi = rsiFull[rsiFull.length - 1];
+    const maLineSlice = timeframeName === 'short' ? ema9Slice : timeframeName === 'medium' ? sma50Slice : sma200Slice;
+    const maFilterFull = timeframeName === 'short' ? ema9Full : timeframeName === 'medium' ? sma50Full : sma200Full;
+
+    const indices = slice.map((_, i) => i);
+    const logCloses = slice.map(d => Math.log(d.close));
+    const trend = utils.calculateRobustTrend(indices, logCloses);
+    const patterns = findPatterns(slice, tfConfig.pivotWin);
+    const vp = calculateVolumeProfile(slice, 28);
+    const vpStats = analyzeVolumeProfile(vp);
+
+    const lastAtr = atrSlice[atrSlice.length - 1] || (slice[slice.length - 1].close * 0.03);
+    const structure = classifyMarketStructure(
+      patterns.majorHighs,
+      patterns.majorLows,
+      sma50Slice[sma50Slice.length - 1],
+      sma200Slice[sma200Slice.length - 1]
+    );
+    const formation = classifyFormation(
+      patterns.resLine,
+      patterns.supLine,
+      slice.length,
+      slice[slice.length - 1].close
+    );
+
+    // Signal generation for backtest & on-chart TA arrows
+    const backtestSignals = [];
+    const chartSignals = [];
+    const startLook = 50;
+    const adxThreshold = tfConfig.adxThreshold || 20;
+
+    for (let i = startLook; i < data.length - 1; i++) {
+      const curr = macdFull[i];
+      const prev = macdFull[i - 1];
+      if (!curr || !prev) continue;
+
+      const close = data[i].close;
+      const open = data[i].open;
+      const trendFilter = maFilterFull[i];
+      if (trendFilter === null) continue;
+
+      const isBullishTrend = close > trendFilter;
+      const isBearishTrend = close < trendFilter;
+      const rsiVal = rsiFull[i];
+      const prevRsi = rsiFull[i - 1];
+      const adx = adxFull[i] || 0;
+      const isGreenCandle = close > open;
+      const isRedCandle = close < open;
+
+      if (adx > adxThreshold) {
+        if (curr.histogram > 0 && prev.histogram <= 0 && isBullishTrend && rsiVal < 70 && isGreenCandle) {
+          backtestSignals.push({ type: 'buy', price: close, localIndex: i, label: 'MACD Trend' });
+        } else if (curr.histogram < 0 && prev.histogram >= 0 && isBearishTrend && rsiVal > 30 && isRedCandle) {
+          backtestSignals.push({ type: 'sell', price: close, localIndex: i, label: 'MACD Trend' });
+        }
+      }
+
+      const longTermTrend = sma200Full[i];
+      if (longTermTrend !== null) {
+        const macroBull = close > longTermTrend;
+        if (rsiVal > 30 && prevRsi <= 30 && (timeframeName === 'short' || macroBull)) {
+          backtestSignals.push({ type: 'buy', price: close, localIndex: i, label: 'RSI Dip' });
+        } else if (rsiVal < 70 && prevRsi >= 70 && (timeframeName === 'short' || !macroBull)) {
+          backtestSignals.push({ type: 'sell', price: close, localIndex: i, label: 'RSI Top' });
+        }
+      }
+    }
+
+    backtestSignals.forEach(s => {
+      if (s.localIndex >= sliceStartIndex) {
+        chartSignals.push({ ...s, localIndex: s.localIndex - sliceStartIndex });
+      }
+    });
+
+    const sortedChartSignals = chartSignals.sort((a, b) => a.localIndex - b.localIndex);
+    const filteredChartSignals = [];
+    const minGap = timeframeName === 'short' ? 5 : timeframeName === 'medium' ? 14 : 28;
+
+    for (const s of sortedChartSignals) {
+      const last = filteredChartSignals[filteredChartSignals.length - 1];
+      if (!last || (s.localIndex - last.localIndex) > minGap) {
+        filteredChartSignals.push(s);
+      }
+    }
+    patterns.signals = filteredChartSignals;
+
+    // ==========================================
+    // TRANSPARENT FACTOR ATTRIBUTION SCORING
+    // ==========================================
+    const lastBar = slice[slice.length - 1];
+    const prevBar = slice.length > 1 ? slice[slice.length - 2] : lastBar;
+    const current = lastBar.close;
+    const change24hPct = prevBar.close > 0 ? (current - prevBar.close) / prevBar.close : 0;
+    const currentTrendFilter = maFilterFull[maFilterFull.length - 1];
+
+    const weights = tfConfig.weights;
+    const trendSlopeAnnual = trend.slope * 365;
+    const trendDir = trendSlopeAnnual > 0.08 ? 'rising' : trendSlopeAnnual < -0.08 ? 'falling' : 'sideways';
+
+    // 1. Classical Trend & MA Structure
+    let trendFactor = 0;
+    if (trendDir === 'rising') trendFactor += weights.trend * 0.55;
+    else if (trendDir === 'falling') trendFactor -= weights.trend * 0.55;
+    if (Number.isFinite(currentTrendFilter)) {
+      trendFactor += current >= currentTrendFilter ? weights.trend * 0.3 : -weights.trend * 0.3;
+    }
+    if (structure.bias === 'bullish') trendFactor += weights.trend * 0.15;
+    else if (structure.bias === 'bearish') trendFactor -= weights.trend * 0.15;
+    trendFactor = Math.round(trendFactor);
+
+    // 2. AI Log-Regression Channel & Breakout
+    const mlLast = trend.slope * (slice.length - 1) + trend.intercept;
+    const fairValue = Math.exp(mlLast);
+    const upperBand = Math.exp(mlLast + 2.0 * trend.sigma);
+    const lowerBand = Math.exp(mlLast - 2.0 * trend.sigma);
+    const zDistance = trend.sigma > 0 ? (Math.log(current) - mlLast) / trend.sigma : 0;
+    const trendStatus = current > upperBand ? 'break_up' : current < lowerBand ? 'break_down' : 'inside';
+
+    let breakoutFactor = 0;
+    if (trendStatus === 'break_up') breakoutFactor = weights.breakout;
+    else if (trendStatus === 'break_down') breakoutFactor = -weights.breakout;
+    else {
+      // Smooth mean-reversion / directional tilt inside channel
+      breakoutFactor = Math.round(Math.max(-1, Math.min(1, zDistance / 2)) * weights.breakout * 0.55);
+    }
+
+    // 3. Classical RSI (14) Momentum / Extremes
+    let rsiFactor = 0;
+    if (rsi <= 30) rsiFactor = weights.rsi;
+    else if (rsi < 40) rsiFactor = Math.round(weights.rsi * 0.45);
+    else if (rsi >= 70) rsiFactor = -weights.rsi;
+    else if (rsi > 60) rsiFactor = -Math.round(weights.rsi * 0.45);
+
+    // 4. Classical MACD Impulse
+    const lastMacd = macdSlice[macdSlice.length - 1];
+    const prevMacd = macdSlice[macdSlice.length - 2];
+    let macdFactor = 0;
+    if (lastMacd && prevMacd) {
+      const histImproving = lastMacd.histogram > prevMacd.histogram;
+      const histPositive = lastMacd.histogram > 0;
+      if (histPositive && histImproving) macdFactor = weights.macd;
+      else if (histPositive && !histImproving) macdFactor = Math.round(weights.macd * 0.35);
+      else if (!histPositive && !histImproving) macdFactor = -weights.macd;
+      else macdFactor = -Math.round(weights.macd * 0.35);
+    }
+
+    // Funding / OI stats (prefer live perpetual funding rate if available for latest point)
+    const fundingAll = data.map(d => d.fundingRate);
+    const latestFundingRef = Number.isFinite(fundingRealTime?.rate) ? fundingRealTime.rate : lastBar.fundingRate;
+    const fundingStats = utils.computeDistributionStats(fundingAll, latestFundingRef);
+    const fundingExtreme = utils.classifyFundingExtreme(fundingStats);
+
+    const oiChangesAll = data.map(d => d.oiChangePct);
+    const lastOiChange = lastBar.oiChangePct;
+    const oiStats = utils.computeDistributionStats(oiChangesAll, lastOiChange);
+
+    let oiFlowLabel = 'Neutral';
+    if (slice.length > 1 && Number.isFinite(lastOiChange)) {
+      const priceChange = prevBar.close > 0 ? (lastBar.close - prevBar.close) / prevBar.close : 0;
+      oiFlowLabel = utils.classifyOpenInterestFlow(priceChange, lastOiChange, oiStats);
+    }
+
+    // 5. Modern Derivatives & Funding Microstructure
+    let derivFactor = 0;
+    let derivativesRisk = 'NONE';
+    let smartMoneyDelta = null;
+    let derivativesSentiment = 'Neutral';
+
+    if (derivatives && derivatives.binanceTop && derivatives.binanceGlobal) {
+      smartMoneyDelta = (derivatives.binanceTop.positions.longPct || 0) -
+                        (derivatives.binanceGlobal.longPct || 0);
+      if (smartMoneyDelta > 0.05) {
+        derivFactor += Math.round(weights.derivatives * 0.6);
+        derivativesSentiment = 'Bullish Whale Divergence';
+      } else if (smartMoneyDelta < -0.05) {
+        derivFactor -= Math.round(weights.derivatives * 0.6);
+        derivativesSentiment = 'Bearish Whale Divergence';
+      }
+
+      if (derivatives.binanceGlobal.ratio > 2.5) {
+        derivFactor -= Math.round(weights.derivatives * 0.7);
+        derivativesRisk = 'LONG_CROWDED';
+        derivativesSentiment = 'Overcrowded Longs';
+      } else if (derivatives.binanceGlobal.ratio < 0.7) {
+        derivFactor += Math.round(weights.derivatives * 0.7);
+        derivativesRisk = 'SHORT_CROWDED';
+        derivativesSentiment = 'Overcrowded Shorts';
+      }
+    } else if (fundingStats) {
+      // Use live + historical funding crowding when Binance L/S is unavailable
+      if (fundingExtreme.side === 'short') {
+        derivFactor += Math.round(weights.derivatives * (fundingStats.percentile <= 5 ? 0.7 : 0.4));
+        derivativesSentiment = fundingStats.latest < 0
+          ? (fundingStats.percentile <= 5 ? 'Short Crowding (Fuel)' : 'Negative Funding Bias')
+          : 'Depressed Long Carry';
+        derivativesRisk = fundingStats.percentile <= 5 ? 'SHORT_CROWDED' : 'NONE';
+      } else if (fundingExtreme.side === 'long') {
+        derivFactor -= Math.round(weights.derivatives * (fundingStats.percentile >= 95 ? 0.7 : 0.4));
+        derivativesSentiment = fundingStats.percentile >= 95 ? 'Long Crowding Risk' : 'Elevated Long Carry';
+        derivativesRisk = fundingStats.percentile >= 95 ? 'LONG_CROWDED' : 'NONE';
+      } else if (perpSnapshot?.basisPct != null) {
+        derivativesSentiment = perpSnapshot.basisPct > 0.001 ? 'Contango (Mild Long)' : perpSnapshot.basisPct < -0.001 ? 'Backwardation' : 'Balanced Perp Carry';
+      }
+    }
+    derivFactor = Math.max(-weights.derivatives, Math.min(weights.derivatives, derivFactor));
+
+    // 6. Alt-Data Sentiment Z-Score (Contrarian F&G + Google Trends)
+    const lastFgZ = lastBar.fearGreedZ;
+    const lastGtZ = lastBar.gtCompositeZ;
+    let sentimentFactor = 0;
+    if (Number.isFinite(lastFgZ)) {
+      if (lastFgZ <= -1.5) sentimentFactor += Math.round(weights.sentiment * 0.8);
+      else if (lastFgZ <= -0.8) sentimentFactor += Math.round(weights.sentiment * 0.4);
+      else if (lastFgZ >= 1.5) sentimentFactor -= Math.round(weights.sentiment * 0.8);
+      else if (lastFgZ >= 0.8) sentimentFactor -= Math.round(weights.sentiment * 0.4);
+    }
+    if (Number.isFinite(lastGtZ)) {
+      if (lastGtZ >= 1.8) sentimentFactor -= Math.round(weights.sentiment * 0.35);
+      else if (lastGtZ <= -1.2) sentimentFactor += Math.round(weights.sentiment * 0.25);
+    }
+    sentimentFactor = Math.max(-weights.sentiment, Math.min(weights.sentiment, sentimentFactor));
+
+    const score = Math.max(
+      -100,
+      Math.min(100, trendFactor + breakoutFactor + rsiFactor + macdFactor + derivFactor + sentimentFactor)
+    );
+
+    const factors = [
+      { id: 'trend', lens: 'classical', label: `Trend & ${tfConfig.maLabel}`, score: trendFactor, maxWeight: weights.trend },
+      { id: 'rsi', lens: 'classical', label: `RSI (${tfConfig.rsi})`, score: rsiFactor, maxWeight: weights.rsi },
+      { id: 'macd', lens: 'classical', label: 'MACD Impulse', score: macdFactor, maxWeight: weights.macd },
+      { id: 'regression', lens: 'quant', label: 'Log-Reg ±2σ', score: breakoutFactor, maxWeight: weights.breakout },
+      { id: 'derivatives', lens: 'quant', label: 'Perp Crowding', score: derivFactor, maxWeight: weights.derivatives },
+      { id: 'sentiment', lens: 'quant', label: 'Sentiment Z', score: sentimentFactor, maxWeight: weights.sentiment }
+    ];
+
+    // Fibonacci & Regime
+    const fibSwing = findFibSwing(slice, patterns, trend);
+    const fibLevels = calculateFibLevels(fibSwing);
+    let fibPocket = null;
+    if (fibLevels.length) {
+      const golden = fibLevels.filter(f => f.ratio === 0.5 || f.ratio === 0.618);
+      if (golden.length === 2) {
+        fibPocket = {
+          low: Math.min(...golden.map(g => g.price)),
+          high: Math.max(...golden.map(g => g.price))
+        };
+      }
+    }
+
+    let regime = 'RANGING';
+    if (adxVal > 25) regime = adxVal > 35 ? 'STRONG_TREND' : 'TRENDING';
+
+    // Map pivots & signals directly onto each bar for O(1) rendering
+    const highMap = new Map();
+    patterns.majorHighs.forEach(h => highMap.set(h.localIndex, h));
+    const lowMap = new Map();
+    patterns.majorLows.forEach(l => lowMap.set(l.localIndex, l));
+    const sigMap = new Map();
+    patterns.signals.forEach(s => sigMap.set(s.localIndex, s));
+
+    const processed = slice.map((d, i) => {
+      const ml = trend.slope * i + trend.intercept;
+      let resY = null;
+      let supY = null;
+
+      if (patterns.resLine && i >= patterns.resLine.p1.localIndex) {
+        const anchor = patterns.resLine.p1.base ?? patterns.resLine.p1.high;
+        resY = anchor + patterns.resLine.slope * (i - patterns.resLine.p1.localIndex);
+      }
+      if (patterns.supLine && i >= patterns.supLine.p1.localIndex) {
+        const anchor = patterns.supLine.p1.base ?? patterns.supLine.p1.low;
+        supY = anchor + patterns.supLine.slope * (i - patterns.supLine.p1.localIndex);
+      }
+
+      const sig = sigMap.get(i);
+      const pHigh = highMap.get(i);
+      const pLow = lowMap.get(i);
+
+      return {
+        ...d,
+        _align: 0,
+        trendMid: Math.exp(ml),
+        trendUpper: Math.exp(ml + 2.0 * trend.sigma),
+        trendLower: Math.exp(ml - 2.0 * trend.sigma),
+        formationRes: resY,
+        formationSup: supY,
+        signalType: sig?.type || null,
+        signalLabel: sig?.label || null,
+        pivotHighTag: pHigh ? (pHigh.dowTag || 'H') : null,
+        pivotLowTag: pLow ? (pLow.dowTag || 'L') : null,
+        rsi: rsiSlice[i],
+        adx: adxSlice[i],
+        macdHist: macdSlice[i]?.histogram ?? 0,
+        macdSignal: macdSlice[i]?.signal ?? 0,
+        macdLine: macdSlice[i]?.macd ?? 0,
+        ema9: ema9Slice[i],
+        sma50: sma50Slice[i],
+        sma200: sma200Slice[i],
+        emaLine: maLineSlice[i]
+      };
+    });
+
+    const macdHist = macdSlice.length >= 1 ? (macdSlice[macdSlice.length - 1]?.histogram ?? 0) : 0;
+    const prevMacdHist = macdSlice.length >= 2 ? (macdSlice[macdSlice.length - 2]?.histogram ?? 0) : 0;
+
+    const tradeSetups = calculateTradeSetups(
+      slice, current, patterns.supLevels, patterns.resLevels,
+      lastAtr, score,
+      { hist: macdHist, prevHist: prevMacdHist },
+      regime, vp, derivatives, timeframeName, fundingRealTime,
+      patterns, currentTrendFilter
+    );
+
+    const backtestStats = runBacktest(data, backtestSignals, atrFull, tfConfig.days, regime);
+    const velocity = adxSlope > 0 ? 'Accelerating' : 'Decelerating';
+
+    // Smart-money trend over recent 14D vs prior 14D (when available)
+    let deltaTrend = 'stable';
+    if (derivatives && derivatives.binanceTop && derivatives.binanceGlobal) {
+      const recentSlice = slice.slice(-14);
+      const olderSlice = slice.slice(-28, -14);
+      const rG = recentSlice.filter(d => Number.isFinite(d.globalLsRatio));
+      const oG = olderSlice.filter(d => Number.isFinite(d.globalLsRatio));
+      const rT = recentSlice.filter(d => Number.isFinite(d.topLsRatio));
+      const oT = olderSlice.filter(d => Number.isFinite(d.topLsRatio));
+      if (rG.length >= 5 && oG.length >= 5 && rT.length >= 5 && oT.length >= 5) {
+        const avgRG = rG.reduce((s, d) => s + d.globalLsRatio, 0) / rG.length;
+        const avgOG = oG.reduce((s, d) => s + d.globalLsRatio, 0) / oG.length;
+        const avgRT = rT.reduce((s, d) => s + d.topLsRatio, 0) / rT.length;
+        const avgOT = oT.reduce((s, d) => s + d.topLsRatio, 0) / oT.length;
+        const divChange = (avgRT - avgOT) - (avgRG - avgOG);
+        if (divChange > 0.05) deltaTrend = 'whales accumulating';
+        else if (divChange < -0.05) deltaTrend = 'whales distributing';
+        else if (avgRT - avgOT > 0.03) deltaTrend = 'whales adding longs';
+        else if (avgRT - avgOT < -0.03) deltaTrend = 'whales reducing longs';
+      }
+    }
+
+    // Classical polarity-accurate S/R clusters:
+    // Levels below spot act as Support (S1 = closest); levels above spot act as Resistance (R1 = closest)
+    const allPivotClusters = [
+      ...patterns.supLevels.map(s => ({ ...s, origin: 'support' })),
+      ...patterns.resLevels.map(r => ({ ...r, origin: 'resistance' }))
+    ];
+
+    const pickCleanLevels = (candidates, sortFn, maxCount = 3) => {
+      const sorted = [...candidates].sort(sortFn);
+      const picked = [];
+      for (const lvl of sorted) {
+        if (picked.every(p => Math.abs(p.price - lvl.price) / lvl.price > 0.025)) {
+          picked.push({
+            ...lvl,
+            volStrength: getVolumeStrength(lvl.price, vp),
+            width: 1 + getVolumeStrength(lvl.price, vp) * 3
+          });
+        }
+        if (picked.length >= maxCount) break;
+      }
+      return picked;
+    };
+
+    // Prefer strongest nearby clusters below spot for Support, above spot for Resistance
+    const belowCandidates = allPivotClusters.filter(l => l.price < current * 0.992);
+    const aboveCandidates = allPivotClusters.filter(l => l.price > current * 1.008);
+
+    const smartSupports = pickCleanLevels(
+      belowCandidates,
+      (a, b) => (b.strength - a.strength) || (b.price - a.price),
+      3
+    ).sort((a, b) => b.price - a.price); // S1 closest below spot
+
+    const smartResistances = pickCleanLevels(
+      aboveCandidates,
+      (a, b) => (b.strength - a.strength) || (a.price - b.price),
+      3
+    ).sort((a, b) => a.price - b.price); // R1 closest above spot
+
+    const regression = {
+      slopeAnnualPct: trendSlopeAnnual,
+      rSquared: trend.rSquared || 0,
+      zDistance,
+      fairValue,
+      upperBand,
+      lowerBand,
+      status: trendStatus
+    };
+
+    const analystBrief = generateAnalystBrief({
+      current, tfConfig, structure, formation, currentTrendFilter,
+      smartSupports, smartResistances, regression, regime, adx: adxVal,
+      velocity, rsi, lastFgZ, lastGtZ, fundingStats, fundingExtreme,
+      tradeSetups, vpStats
+    });
+
+    const hasPositioningHistory = processed.some(
+      d => Number.isFinite(d.globalLsRatio) || Number.isFinite(d.openInterestUsd)
+    );
+    const hasFundingHistory = processed.some(d => Number.isFinite(d.fundingRate));
+
+    return {
+      timeframeName,
+      tfConfig,
+      data: processed,
+      vp,
+      vpStats,
+      patterns,
+      structure,
+      formation,
+      regression,
+      factors,
+      analystBrief,
+      current,
+      change24hPct,
+      score,
+      trend: { dir: score > 0 ? 'rising' : score < 0 ? 'falling' : 'sideways' },
+      rsi,
+      regime,
+      adx: adxVal,
+      diPlus,
+      diMinus,
+      atrPct: lastAtr / current,
+      tradeSetups,
+      backtestStats,
+      fib: { swing: fibSwing, levels: fibLevels, goldenPocket: fibPocket },
+      smartSupports,
+      smartResistances,
+      derivatives,
+      derivativesRisk,
+      smartMoneyDelta,
+      derivativesSentiment,
+      deltaTrend,
+      velocity,
+      fundingStats,
+      fundingExtreme,
+      oiStats,
+      oiFlowLabel,
+      hasPositioningHistory,
+      hasFundingHistory
     };
   };
 
@@ -766,13 +1483,17 @@
     calculateMACD,
     calculateADX,
     calculateVolumeProfile,
+    analyzeVolumeProfile,
     getVolumeStrength,
     findLiquidityLevel,
     findPatterns,
+    classifyMarketStructure,
+    classifyFormation,
     findFibSwing,
     calculateFibLevels,
     calculateTradeSetups,
-    runBacktest
+    runBacktest,
+    analyzeTimeframe
   };
 
 })();
