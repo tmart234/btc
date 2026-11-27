@@ -520,26 +520,103 @@
   // MAIN MARKET DATA ASSEMBLY
   // ============================================
 
+  async function fetchWeeklyOhlcv(dailyFallback) {
+    const normalizeKlines = (arr) => {
+      if (!Array.isArray(arr) || arr.length < 52) return null;
+      const seen = new Set();
+      const out = [];
+      for (const k of arr) {
+        const openTimeMs = Number(k[0]);
+        const open = parseFloat(k[1]);
+        const high = parseFloat(k[2]);
+        const low = parseFloat(k[3]);
+        const close = parseFloat(k[4]);
+        const baseVol = parseFloat(k[5]);
+        const quoteVol = parseFloat(k[7]);
+        if (!Number.isFinite(openTimeMs) || !Number.isFinite(close) || close <= 0) continue;
+        const dateStr = new Date(openTimeMs).toISOString().split('T')[0];
+        if (seen.has(dateStr)) continue;
+        seen.add(dateStr);
+        out.push({
+          time: Math.floor(openTimeMs / 1000),
+          open,
+          high,
+          low,
+          close,
+          volumeto: Number.isFinite(quoteVol) && quoteVol > 0 ? quoteVol : baseVol * close,
+          baseVolume: Number.isFinite(baseVol) ? baseVol : 0
+        });
+      }
+      out.sort((a, b) => a.time - b.time);
+      return out.length >= 52 ? out : null;
+    };
+
+    // 1. Binance Vision Weekly (~485+ bars from Aug 2017 -> present, single CORS call)
+    const vision = normalizeKlines(
+      await fetchDirectJson(`${config.API.BINANCE_VISION_KLINES}?symbol=${config.SYMBOL}&interval=1w&limit=1000`, 7000)
+    );
+    if (vision) return vision;
+
+    // 2. Binance US Weekly fallback
+    const binUs = normalizeKlines(
+      await fetchDirectJson(`${config.API.BINANCE_US_KLINES}?symbol=${config.SYMBOL}&interval=1w&limit=1000`, 7000)
+    );
+    if (binUs) return binUs;
+
+    // 3. Fallback: aggregate daily candles into ISO-week Mon-Sun bars
+    if (!Array.isArray(dailyFallback) || !dailyFallback.length) return null;
+    const buckets = new Map();
+    dailyFallback.forEach((d) => {
+      const dt = new Date(d.time * 1000);
+      const day = (dt.getUTCDay() + 6) % 7; // Mon=0..Sun=6
+      const monMs = Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate() - day);
+      const key = Math.floor(monMs / 1000);
+      if (!buckets.has(key)) {
+        buckets.set(key, {
+          time: key,
+          open: d.open,
+          high: d.high,
+          low: d.low,
+          close: d.close,
+          volumeto: d.volumeto,
+          baseVolume: d.baseVolume || 0
+        });
+      } else {
+        const b = buckets.get(key);
+        b.high = Math.max(b.high, d.high);
+        b.low = Math.min(b.low, d.low);
+        b.close = d.close;
+        b.volumeto += d.volumeto;
+        b.baseVolume += (d.baseVolume || 0);
+      }
+    });
+    return Array.from(buckets.values()).sort((a, b) => a.time - b.time);
+  }
+
   async function fetchMarketData() {
     try {
-      const ohlcvResult = await fetchDailyOhlcv();
+      // Fetch daily OHLCV, 9-year weekly OHLCV, and supplementary datasets in parallel
+      const [
+        ohlcvResult,
+        weeklyRaw,
+        fundingRes,
+        fngHistory,
+        gtHistory
+      ] = await Promise.all([
+        fetchDailyOhlcv(),
+        fetchWeeklyOhlcv(null),
+        fetchFundingHistory(),
+        fetchFearGreedHistory(),
+        fetchGoogleTrendsHistory()
+      ]);
+
       if (!ohlcvResult || !ohlcvResult.candles?.length) {
         console.error('[fetchMarketData] All OHLCV providers failed');
         return null;
       }
 
       const priceData = ohlcvResult.candles;
-
-      // Fetch fast direct-CORS supplementary datasets in parallel
-      const [
-        fundingRes,
-        fngHistory,
-        gtHistory
-      ] = await Promise.all([
-        fetchFundingHistory(),
-        fetchFearGreedHistory(),
-        fetchGoogleTrendsHistory()
-      ]);
+      const weeklyCandles = weeklyRaw || await fetchWeeklyOhlcv(priceData);
 
       const lsHistory = {};
       const oiHistory = {};
@@ -669,6 +746,89 @@
         cleanData[0].oiChangePct = 0;
       }
 
+      // Assemble 9+ Year Weekly Series with weekly-averaged Fear & Greed, Funding, and Google Trends
+      const weeklyData = [];
+      if (Array.isArray(weeklyCandles) && weeklyCandles.length) {
+        const wCompRaw = [];
+        const wFngVals = [];
+        let wLastGt = { bitcoin: null, buy: null, crash: null };
+
+        weeklyCandles.forEach((w, idx) => {
+          const startMs = w.time * 1000;
+          const dateStr = new Date(startMs).toISOString().split('T')[0];
+
+          const fngSum = [];
+          let lastFngClass = null;
+          const fundSum = [];
+
+          for (let offset = 0; offset < 7; offset++) {
+            const dStr = new Date(startMs + offset * 86400000).toISOString().split('T')[0];
+            if (fngHistory[dStr] && Number.isFinite(fngHistory[dStr].fearGreed)) {
+              fngSum.push(fngHistory[dStr].fearGreed);
+              lastFngClass = fngHistory[dStr].fearGreedClass || lastFngClass;
+            }
+            if (fundingHistory[dStr]?.length) {
+              fundingHistory[dStr].forEach(r => fundSum.push(r));
+            }
+            if (gtHistory[dStr]) {
+              const g = gtHistory[dStr];
+              if (Number.isFinite(g.bitcoin)) wLastGt.bitcoin = g.bitcoin;
+              if (Number.isFinite(g.buyBitcoin)) wLastGt.buy = g.buyBitcoin;
+              if (Number.isFinite(g.bitcoinCrash)) wLastGt.crash = g.bitcoinCrash;
+            }
+          }
+
+          const fearGreed = fngSum.length ? fngSum.reduce((a, b) => a + b, 0) / fngSum.length : null;
+          const fundingRate = fundSum.length ? fundSum.reduce((a, b) => a + b, 0) / fundSum.length : null;
+
+          let compVal = null;
+          if (wLastGt.buy != null || wLastGt.crash != null) {
+            compVal = 0.5 * (wLastGt.buy ?? 0) - 0.3 * (wLastGt.crash ?? 0) + 0.2 * (wLastGt.bitcoin ?? 0);
+          } else if (wLastGt.bitcoin != null) {
+            compVal = wLastGt.bitcoin;
+          }
+
+          wCompRaw.push(compVal);
+          wFngVals.push(fearGreed);
+
+          weeklyData.push({
+            date: dateStr,
+            index: idx,
+            open: w.open,
+            high: w.high,
+            low: w.low,
+            close: w.close,
+            volume: w.volumeto,
+            baseVolume: w.baseVolume || 0,
+            fundingRate,
+            globalLsRatio: null,
+            topLsRatio: null,
+            openInterest: null,
+            openInterestUsd: null,
+            oiChange: null,
+            oiChangePct: null,
+            fearGreed: fearGreed !== null ? Math.round(fearGreed) : null,
+            fearGreedClass: lastFngClass,
+            gtBitcoin: wLastGt.bitcoin,
+            gtBuy: wLastGt.buy,
+            gtCrash: wLastGt.crash,
+            gtCompositeZ: null,
+            fearGreedZ: null,
+            fgGtDivergence: null
+          });
+        });
+
+        // 52-week (~1Y) rolling Z-scores for weekly macro sentiment
+        const wCompZ = utils.calculateRollingZScore(wCompRaw, 52);
+        const wFngZ = utils.calculateRollingZScore(wFngVals, 52);
+        weeklyData.forEach((row, i) => {
+          row.gtCompositeZ = wCompZ[i];
+          row.fearGreedZ = wFngZ[i];
+          row.fgGtDivergence = wFngZ[i] != null && wCompZ[i] != null ? wFngZ[i] - wCompZ[i] : null;
+          if (i > 0 && row.fundingRate == null) row.fundingRate = weeklyData[i - 1].fundingRate;
+        });
+      }
+
       const sources = {
         spot: ohlcvResult.source,
         funding: fundingRes.source || 'Unavailable',
@@ -677,7 +837,7 @@
         positioning: Object.keys(lsHistory).length ? 'Binance Futures' : null
       };
 
-      return { data: cleanData, sources };
+      return { data: cleanData, weeklyData, sources };
     } catch (err) {
       console.error('[fetchMarketData] unexpected error', err);
       return null;

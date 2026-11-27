@@ -951,40 +951,165 @@
   };
 
   // ============================================
+  // CLASSICAL CANDLESTICK PATTERN RECOGNITION
+  // ============================================
+
+  const detectCandlestickPattern = (slice) => {
+    if (!slice || slice.length < 3) return { name: 'None', bias: 'neutral' };
+    const c = slice[slice.length - 1];
+    const p = slice[slice.length - 2];
+
+    const range = Math.max(c.high - c.low, 1e-6);
+    const body = Math.abs(c.close - c.open);
+    const upperWick = c.high - Math.max(c.open, c.close);
+    const lowerWick = Math.min(c.open, c.close) - c.low;
+    const isBull = c.close >= c.open;
+    const pBull = p.close >= p.open;
+    const bodyRatio = body / range;
+
+    // 1. Bullish / Bearish Engulfing
+    if (isBull && !pBull && c.close > p.open && c.open <= p.close && body > Math.abs(p.close - p.open) * 1.05) {
+      return { name: 'Bullish Engulfing', bias: 'bullish' };
+    }
+    if (!isBull && pBull && c.close < p.open && c.open >= p.close && body > Math.abs(p.close - p.open) * 1.05) {
+      return { name: 'Bearish Engulfing', bias: 'bearish' };
+    }
+
+    // 2. Hammer / Shooting Star (Classical Pin Bars)
+    if (lowerWick >= body * 2.1 && upperWick <= range * 0.2 && bodyRatio <= 0.35) {
+      return { name: 'Hammer / Bull Pin', bias: 'bullish' };
+    }
+    if (upperWick >= body * 2.1 && lowerWick <= range * 0.2 && bodyRatio <= 0.35) {
+      return { name: 'Shooting Star / Bear Pin', bias: 'bearish' };
+    }
+
+    // 3. Inside Bar (Volatility Compression)
+    if (c.high <= p.high && c.low >= p.low) {
+      return { name: 'Inside Bar Coil', bias: 'neutral' };
+    }
+
+    // 4. Doji (Indecision)
+    if (bodyRatio <= 0.12) {
+      return { name: 'Doji Indecision', bias: 'neutral' };
+    }
+
+    // 5. Marubozu / Conviction Candle
+    if (bodyRatio >= 0.78) {
+      return { name: isBull ? 'Bull Marubozu' : 'Bear Marubozu', bias: isBull ? 'bullish' : 'bearish' };
+    }
+
+    return { name: isBull ? 'Bullish Expansion' : 'Bearish Expansion', bias: isBull ? 'bullish' : 'bearish' };
+  };
+
+  // ============================================
+  // BITCOIN GENESIS POWER-LAW SECULAR CORRIDOR
+  // log(P) = a + b * log(days since Genesis 2009-01-03)
+  // ============================================
+
+  const calculatePowerLaw = (slice) => {
+    if (!slice || slice.length < 30) return null;
+    const genesisMs = config.GENESIS_MS || Date.UTC(2009, 0, 3);
+    const logDays = [];
+    const logPrices = [];
+
+    for (let i = 0; i < slice.length; i++) {
+      const tMs = Date.parse(slice[i].date + 'T00:00:00Z');
+      const days = Math.max(100, (tMs - genesisMs) / 86400000);
+      logDays.push(Math.log(days));
+      logPrices.push(Math.log(slice[i].close));
+    }
+
+    const fit = utils.linearRegression(logDays, logPrices);
+    const sigma = utils.calculateSigma(logDays, logPrices, fit.slope, fit.intercept);
+    return {
+      slope: fit.slope,          // Power-law exponent b (~5.2 - 5.8 historically)
+      intercept: fit.intercept,
+      sigma,
+      rSquared: fit.rSquared,
+      logDays
+    };
+  };
+
+  // ============================================
+  // SHARED DATASET ML PREPARATION (HMM + GARCH + FEATURES)
+  // Computed once per dataset (daily or weekly) for speed
+  // ============================================
+
+  const prepareDatasetMl = (data, barUnit = 'daily') => {
+    const ml = window.BTC.ml;
+    if (!ml || !Array.isArray(data) || data.length < 60) return null;
+
+    const isWeekly = barUnit === 'weekly';
+    const barsPerYear = isWeekly ? 52 : 365;
+    const closePrices = data.map(d => d.close);
+
+    const indicators = {
+      rsi: calculateRSI(closePrices, 14),
+      macd: calculateMACD(closePrices),
+      atr: calculateATRSeries(data, 14),
+      emaFast: calculateEMA(closePrices, isWeekly ? 21 : 9),
+      smaMid: calculateSMA(closePrices, 50),
+      smaSlow: calculateSMA(closePrices, 200),
+      adxPack: calculateADX(data, 14)
+    };
+    indicators.adx = indicators.adxPack.adxSeries;
+
+    const hmm = ml.fitGaussianHMM(data, barsPerYear);
+    const garchBase = ml.fitGarch11(data, barsPerYear, isWeekly ? 12 : 21);
+    const featurePack = ml.buildFeaturePack(data, indicators, garchBase, barsPerYear);
+
+    return {
+      barUnit,
+      barsPerYear,
+      indicators,
+      hmm,
+      garchBase,
+      featurePack
+    };
+  };
+
+  // ============================================
   // DYNAMIC AI ANALYST THESIS GENERATOR
   // ============================================
 
   const generateAnalystBrief = ({
-    current, tfConfig, structure, formation, currentTrendFilter,
+    current, tfConfig, structure, formation, candlePattern, currentTrendFilter,
     smartSupports, smartResistances, regression, regime, adx,
-    velocity, rsi, lastFgZ, lastGtZ, fundingStats, fundingExtreme,
-    tradeSetups, vpStats
+    velocity, lastFgZ, fundingStats, fundingExtreme,
+    tradeSetups, vpStats, mlPack
   }) => {
     const maRelation = Number.isFinite(currentTrendFilter)
       ? `${current >= currentTrendFilter ? 'above' : 'below'} its ${tfConfig.maLabel} (${utils.formatPrice(currentTrendFilter)})`
       : 'tracking baseline moving averages';
 
-    const nearSup = smartSupports.find(s => s.price < current) || smartSupports[0];
-    const nearRes = smartResistances.find(r => r.price > current) || smartResistances[0];
+    const nearSup = smartSupports[0];
+    const nearRes = smartResistances[0];
 
     const classicalParts = [
-      `Price sits ${maRelation} within a ${structure.label} structure (${formation.name}).`
+      `Price sits ${maRelation} within a ${structure.label} structure (${formation.name}; latest bar: ${candlePattern.name}).`
     ];
     if (nearSup && nearRes) {
-      classicalParts.push(`Key range framed by ${utils.formatPrice(nearSup.price)} support and ${utils.formatPrice(nearRes.price)} resistance${vpStats?.poc ? `, with VPVR POC at ${utils.formatPrice(vpStats.poc)}` : ''}.`);
+      classicalParts.push(`Range framed by ${utils.formatPrice(nearSup.price)} support and ${utils.formatPrice(nearRes.price)} resistance${vpStats?.poc ? `, with VPVR POC at ${utils.formatPrice(vpStats.poc)}` : ''}.`);
     }
 
     const zStr = Number.isFinite(regression.zDistance)
       ? `${regression.zDistance >= 0 ? '+' : ''}${regression.zDistance.toFixed(2)}σ`
       : '0.0σ';
+    const regName = regression.isPowerLaw ? `Power-Law fair value (b=${regression.powerExponent.toFixed(2)})` : 'log-regression fair value';
+
     const quantParts = [
-      `Trading ${zStr} vs. robust log-regression fair value (${utils.formatPrice(regression.fairValue)}, R² ${(regression.rSquared * 100).toFixed(0)}%) in a ${regime.replace('_', ' ').toLowerCase()} regime (ADX ${adx.toFixed(0)}, ${velocity.toLowerCase()}).`
+      `Trading ${zStr} vs. ${regName} (${utils.formatPrice(regression.fairValue)}, R² ${(regression.rSquared * 100).toFixed(0)}%) in an ADX ${adx.toFixed(0)} ${regime.replace('_', ' ').toLowerCase()} regime.`
     ];
-    if (Number.isFinite(lastFgZ)) {
+
+    if (mlPack?.hmm?.current && mlPack?.gbdt) {
+      const hmmCur = mlPack.hmm.current;
+      const domProb = Math.round(Math.max(hmmCur.bullProb, hmmCur.chopProb, hmmCur.bearProb) * 100);
+      quantParts.push(
+        `HMM infers ${hmmCur.state} (${domProb}% posterior); walk-forward GBDT forecasts ${(mlPack.gbdt.probUp * 100).toFixed(0)}% P(Up) over ${tfConfig.forecastLabel} (OOS AUC ${mlPack.gbdt.oosAuc.toFixed(2)}).`
+      );
+    } else if (Number.isFinite(lastFgZ)) {
       const sentMood = lastFgZ <= -1.2 ? 'contrarian fear zone' : lastFgZ >= 1.2 ? 'elevated greed zone' : 'neutral sentiment band';
       quantParts.push(`Fear & Greed Z at ${lastFgZ.toFixed(2)} (${sentMood})${fundingStats ? `; funding at ${fundingStats.percentile.toFixed(0)}th pct (${fundingExtreme.label})` : ''}.`);
-    } else if (fundingStats) {
-      quantParts.push(`Perpetual funding sits at the ${fundingStats.percentile.toFixed(0)}th historical percentile (${fundingExtreme.label}).`);
     }
 
     let execText = '';
@@ -1000,25 +1125,34 @@
 
     return [
       { lens: 'classical', tag: 'Classical TA', text: classicalParts.join(' ') },
-      { lens: 'quant', tag: 'AI / Quant', text: quantParts.join(' ') },
+      { lens: 'quant', tag: 'AI & ML', text: quantParts.join(' ') },
       { lens: 'risk', tag: 'Execution', text: execText }
     ];
   };
 
   // ============================================
-  // FULL MULTI-LENS TIMEFRAME ANALYZER
+  // FULL MULTI-LENS TIMEFRAME ANALYZER (4 HORIZONS + ML)
   // ============================================
 
-  const analyzeTimeframe = (data, tfConfig, derivatives, fundingRealTime, perpSnapshot) => {
+  const analyzeTimeframe = (data, tfConfig, derivatives, fundingRealTime, perpSnapshot, datasetMlCache) => {
+    const ml = window.BTC.ml;
     const timeframeName = tfConfig.key;
+    const isWeekly = tfConfig.barUnit === 'weekly';
+    const barsPerYear = tfConfig.barsPerYear || (isWeekly ? 52 : 365);
+
+    const dsCache = datasetMlCache || prepareDatasetMl(data, tfConfig.barUnit);
+    const ind = dsCache?.indicators;
+
     const closePrices = data.map(d => d.close);
-    const rsiFull = calculateRSI(closePrices, tfConfig.rsi);
-    const macdFull = calculateMACD(closePrices);
-    const atrFull = calculateATRSeries(data, 14);
-    const sma50Full = calculateSMA(closePrices, 50);
-    const sma200Full = calculateSMA(closePrices, 200);
-    const ema9Full = calculateEMA(closePrices, 9);
-    const { adx: adxVal, diPlus, diMinus, slope: adxSlope, adxSeries: adxFull } = calculateADX(data, 14);
+    const rsiFull = ind ? ind.rsi : calculateRSI(closePrices, tfConfig.rsi);
+    const macdFull = ind ? ind.macd : calculateMACD(closePrices);
+    const atrFull = ind ? ind.atr : calculateATRSeries(data, 14);
+    const emaFastFull = ind ? ind.emaFast : calculateEMA(closePrices, tfConfig.maPeriods?.fast || 9);
+    const smaMidFull = ind ? ind.smaMid : calculateSMA(closePrices, tfConfig.maPeriods?.mid || 50);
+    const smaSlowFull = ind ? ind.smaSlow : calculateSMA(closePrices, tfConfig.maPeriods?.slow || 200);
+    const { adx: adxVal, diPlus, diMinus, slope: adxSlope, adxSeries: adxFull } = ind
+      ? ind.adxPack
+      : calculateADX(data, 14);
 
     const sliceStartIndex = Math.max(0, data.length - tfConfig.days);
     const slice = data.slice(sliceStartIndex);
@@ -1028,27 +1162,38 @@
     const adxSlice = adxFull.slice(sliceStartIndex);
     const macdSlice = macdFull.slice(sliceStartIndex);
     const atrSlice = atrFull.slice(sliceStartIndex);
-    const ema9Slice = ema9Full.slice(sliceStartIndex);
-    const sma50Slice = sma50Full.slice(sliceStartIndex);
-    const sma200Slice = sma200Full.slice(sliceStartIndex);
+    const emaFastSlice = emaFastFull.slice(sliceStartIndex);
+    const smaMidSlice = smaMidFull.slice(sliceStartIndex);
+    const smaSlowSlice = smaSlowFull.slice(sliceStartIndex);
 
     const rsi = rsiFull[rsiFull.length - 1];
-    const maLineSlice = timeframeName === 'short' ? ema9Slice : timeframeName === 'medium' ? sma50Slice : sma200Slice;
-    const maFilterFull = timeframeName === 'short' ? ema9Full : timeframeName === 'medium' ? sma50Full : sma200Full;
+    const maLineSlice = timeframeName === 'short'
+      ? emaFastSlice
+      : timeframeName === 'medium'
+        ? smaMidSlice
+        : smaSlowSlice;
+    const maFilterFull = timeframeName === 'short'
+      ? emaFastFull
+      : timeframeName === 'medium'
+        ? smaMidFull
+        : smaSlowFull;
 
+    // Fit secular Bitcoin Genesis Power Law on 5Y+ Weekly, or Robust Log-Linear Regression on Daily
     const indices = slice.map((_, i) => i);
     const logCloses = slice.map(d => Math.log(d.close));
     const trend = utils.calculateRobustTrend(indices, logCloses);
+    const powerLaw = isWeekly ? calculatePowerLaw(slice) : null;
+
     const patterns = findPatterns(slice, tfConfig.pivotWin);
     const vp = calculateVolumeProfile(slice, 28);
     const vpStats = analyzeVolumeProfile(vp);
 
-    const lastAtr = atrSlice[atrSlice.length - 1] || (slice[slice.length - 1].close * 0.03);
+    const lastAtr = atrSlice[atrSlice.length - 1] || (slice[slice.length - 1].close * (isWeekly ? 0.08 : 0.03));
     const structure = classifyMarketStructure(
       patterns.majorHighs,
       patterns.majorLows,
-      sma50Slice[sma50Slice.length - 1],
-      sma200Slice[sma200Slice.length - 1]
+      smaMidSlice[smaMidSlice.length - 1],
+      smaSlowSlice[smaSlowSlice.length - 1]
     );
     const formation = classifyFormation(
       patterns.resLine,
@@ -1056,11 +1201,56 @@
       slice.length,
       slice[slice.length - 1].close
     );
+    const candlePattern = detectCandlestickPattern(slice);
+
+    // Match Bitcoin Halving dates onto nearest in-slice bar dates (for 3Y and 5Y+ secular charts)
+    const halvingMarkers = [];
+    if (slice.length > 100 && Array.isArray(config.HALVING_EVENTS)) {
+      const firstDate = slice[0].date;
+      const lastDate = slice[slice.length - 1].date;
+      config.HALVING_EVENTS.forEach((ev) => {
+        if (ev.date >= firstDate && ev.date <= lastDate) {
+          let bestDate = slice[0].date;
+          let bestDiff = Infinity;
+          const evMs = Date.parse(ev.date + 'T00:00:00Z');
+          for (let i = 0; i < slice.length; i++) {
+            const diff = Math.abs(Date.parse(slice[i].date + 'T00:00:00Z') - evMs);
+            if (diff < bestDiff) {
+              bestDiff = diff;
+              bestDate = slice[i].date;
+            }
+          }
+          halvingMarkers.push({ ...ev, barDate: bestDate });
+        }
+      });
+    }
+
+    // Horizon-specific GARCH forecast cone & Walk-Forward GBDT ML model
+    const hmm = dsCache?.hmm || null;
+    const garch = ml
+      ? ml.fitGarch11(data, barsPerYear, tfConfig.forecastHorizon || 21)
+      : (dsCache?.garchBase || null);
+    const gbdt = (ml && dsCache?.featurePack)
+      ? ml.fitWalkForwardGBDT(dsCache.featurePack, tfConfig.forecastHorizon || 21)
+      : null;
+    const mlEnsemble = ml
+      ? ml.computeMlEnsemble({ gbdt, tfjs: null, hmm, garch })
+      : null;
+
+    const mlPack = {
+      hmm,
+      garch,
+      gbdt,
+      ensemble: mlEnsemble,
+      featurePack: dsCache?.featurePack || null,
+      forecastHorizon: tfConfig.forecastHorizon,
+      forecastLabel: tfConfig.forecastLabel
+    };
 
     // Signal generation for backtest & on-chart TA arrows
     const backtestSignals = [];
     const chartSignals = [];
-    const startLook = 50;
+    const startLook = isWeekly ? 26 : 50;
     const adxThreshold = tfConfig.adxThreshold || 20;
 
     for (let i = startLook; i < data.length - 1; i++) {
@@ -1070,8 +1260,8 @@
 
       const close = data[i].close;
       const open = data[i].open;
-      const trendFilter = maFilterFull[i];
-      if (trendFilter === null) continue;
+      const trendFilter = maFilterFull[i] ?? smaMidFull[i];
+      if (trendFilter === null || trendFilter === undefined) continue;
 
       const isBullishTrend = close > trendFilter;
       const isBearishTrend = close < trendFilter;
@@ -1082,19 +1272,21 @@
       const isRedCandle = close < open;
 
       if (adx > adxThreshold) {
-        if (curr.histogram > 0 && prev.histogram <= 0 && isBullishTrend && rsiVal < 70 && isGreenCandle) {
+        if (curr.histogram > 0 && prev.histogram <= 0 && isBullishTrend && rsiVal < 72 && isGreenCandle) {
           backtestSignals.push({ type: 'buy', price: close, localIndex: i, label: 'MACD Trend' });
-        } else if (curr.histogram < 0 && prev.histogram >= 0 && isBearishTrend && rsiVal > 30 && isRedCandle) {
+        } else if (curr.histogram < 0 && prev.histogram >= 0 && isBearishTrend && rsiVal > 28 && isRedCandle) {
           backtestSignals.push({ type: 'sell', price: close, localIndex: i, label: 'MACD Trend' });
         }
       }
 
-      const longTermTrend = sma200Full[i];
-      if (longTermTrend !== null) {
+      const longTermTrend = smaSlowFull[i] ?? smaMidFull[i];
+      if (longTermTrend !== null && longTermTrend !== undefined) {
         const macroBull = close > longTermTrend;
-        if (rsiVal > 30 && prevRsi <= 30 && (timeframeName === 'short' || macroBull)) {
+        const lowBand = isWeekly ? 36 : 30;
+        const highBand = isWeekly ? 72 : 70;
+        if (rsiVal > lowBand && prevRsi <= lowBand && (timeframeName === 'short' || macroBull)) {
           backtestSignals.push({ type: 'buy', price: close, localIndex: i, label: 'RSI Dip' });
-        } else if (rsiVal < 70 && prevRsi >= 70 && (timeframeName === 'short' || !macroBull)) {
+        } else if (rsiVal < highBand && prevRsi >= highBand && (timeframeName === 'short' || !macroBull)) {
           backtestSignals.push({ type: 'sell', price: close, localIndex: i, label: 'RSI Top' });
         }
       }
@@ -1108,7 +1300,7 @@
 
     const sortedChartSignals = chartSignals.sort((a, b) => a.localIndex - b.localIndex);
     const filteredChartSignals = [];
-    const minGap = timeframeName === 'short' ? 5 : timeframeName === 'medium' ? 14 : 28;
+    const minGap = timeframeName === 'short' ? 5 : timeframeName === 'medium' ? 14 : timeframeName === 'secular' ? 10 : 28;
 
     for (const s of sortedChartSignals) {
       const last = filteredChartSignals[filteredChartSignals.length - 1];
@@ -1125,37 +1317,54 @@
     const prevBar = slice.length > 1 ? slice[slice.length - 2] : lastBar;
     const current = lastBar.close;
     const change24hPct = prevBar.close > 0 ? (current - prevBar.close) / prevBar.close : 0;
-    const currentTrendFilter = maFilterFull[maFilterFull.length - 1];
+    const currentTrendFilter = maFilterFull[maFilterFull.length - 1] ?? smaMidFull[smaMidFull.length - 1];
 
     const weights = tfConfig.weights;
-    const trendSlopeAnnual = trend.slope * 365;
+    const trendSlopeAnnual = trend.slope * barsPerYear;
     const trendDir = trendSlopeAnnual > 0.08 ? 'rising' : trendSlopeAnnual < -0.08 ? 'falling' : 'sideways';
 
     // 1. Classical Trend & MA Structure
     let trendFactor = 0;
-    if (trendDir === 'rising') trendFactor += weights.trend * 0.55;
-    else if (trendDir === 'falling') trendFactor -= weights.trend * 0.55;
+    if (trendDir === 'rising') trendFactor += weights.trend * 0.50;
+    else if (trendDir === 'falling') trendFactor -= weights.trend * 0.50;
     if (Number.isFinite(currentTrendFilter)) {
-      trendFactor += current >= currentTrendFilter ? weights.trend * 0.3 : -weights.trend * 0.3;
+      trendFactor += current >= currentTrendFilter ? weights.trend * 0.35 : -weights.trend * 0.35;
     }
     if (structure.bias === 'bullish') trendFactor += weights.trend * 0.15;
     else if (structure.bias === 'bearish') trendFactor -= weights.trend * 0.15;
     trendFactor = Math.round(trendFactor);
 
-    // 2. AI Log-Regression Channel & Breakout
-    const mlLast = trend.slope * (slice.length - 1) + trend.intercept;
-    const fairValue = Math.exp(mlLast);
-    const upperBand = Math.exp(mlLast + 2.0 * trend.sigma);
-    const lowerBand = Math.exp(mlLast - 2.0 * trend.sigma);
-    const zDistance = trend.sigma > 0 ? (Math.log(current) - mlLast) / trend.sigma : 0;
+    // 2. AI Log-Regression / Secular Power-Law Corridor
+    let mlLast, fairValue, upperBand, lowerBand, zDistance, regR2;
+    if (powerLaw) {
+      const lastLogDay = powerLaw.logDays[powerLaw.logDays.length - 1];
+      mlLast = powerLaw.slope * lastLogDay + powerLaw.intercept;
+      fairValue = Math.exp(mlLast);
+      upperBand = Math.exp(mlLast + 2.0 * powerLaw.sigma);
+      lowerBand = Math.exp(mlLast - 2.0 * powerLaw.sigma);
+      zDistance = powerLaw.sigma > 0 ? (Math.log(current) - mlLast) / powerLaw.sigma : 0;
+      regR2 = powerLaw.rSquared;
+    } else {
+      mlLast = trend.slope * (slice.length - 1) + trend.intercept;
+      fairValue = Math.exp(mlLast);
+      upperBand = Math.exp(mlLast + 2.0 * trend.sigma);
+      lowerBand = Math.exp(mlLast - 2.0 * trend.sigma);
+      zDistance = trend.sigma > 0 ? (Math.log(current) - mlLast) / trend.sigma : 0;
+      regR2 = trend.rSquared || 0;
+    }
+
     const trendStatus = current > upperBand ? 'break_up' : current < lowerBand ? 'break_down' : 'inside';
 
     let breakoutFactor = 0;
-    if (trendStatus === 'break_up') breakoutFactor = weights.breakout;
-    else if (trendStatus === 'break_down') breakoutFactor = -weights.breakout;
-    else {
-      // Smooth mean-reversion / directional tilt inside channel
-      breakoutFactor = Math.round(Math.max(-1, Math.min(1, zDistance / 2)) * weights.breakout * 0.55);
+    if (isWeekly) {
+      // On 5Y+ Power Law, below fair value = secular discount (bullish value), extreme +2σ = cycle blow-off risk
+      if (zDistance <= -1.2) breakoutFactor = weights.breakout;
+      else if (zDistance >= 1.5) breakoutFactor = -weights.breakout;
+      else breakoutFactor = Math.round(Math.max(-1, Math.min(1, -zDistance / 1.8)) * weights.breakout * 0.65);
+    } else {
+      if (trendStatus === 'break_up') breakoutFactor = weights.breakout;
+      else if (trendStatus === 'break_down') breakoutFactor = -weights.breakout;
+      else breakoutFactor = Math.round(Math.max(-1, Math.min(1, zDistance / 2)) * weights.breakout * 0.55);
     }
 
     // 3. Classical RSI (14) Momentum / Extremes
@@ -1194,7 +1403,7 @@
       oiFlowLabel = utils.classifyOpenInterestFlow(priceChange, lastOiChange, oiStats);
     }
 
-    // 5. Modern Derivatives & Funding Microstructure
+    // 5. Modern Derivatives & ML Ensemble Microstructure
     let derivFactor = 0;
     let derivativesRisk = 'NONE';
     let smartMoneyDelta = null;
@@ -1221,7 +1430,6 @@
         derivativesSentiment = 'Overcrowded Shorts';
       }
     } else if (fundingStats) {
-      // Use live + historical funding crowding when Binance L/S is unavailable
       if (fundingExtreme.side === 'short') {
         derivFactor += Math.round(weights.derivatives * (fundingStats.percentile <= 5 ? 0.7 : 0.4));
         derivativesSentiment = fundingStats.latest < 0
@@ -1263,7 +1471,7 @@
       { id: 'trend', lens: 'classical', label: `Trend & ${tfConfig.maLabel}`, score: trendFactor, maxWeight: weights.trend },
       { id: 'rsi', lens: 'classical', label: `RSI (${tfConfig.rsi})`, score: rsiFactor, maxWeight: weights.rsi },
       { id: 'macd', lens: 'classical', label: 'MACD Impulse', score: macdFactor, maxWeight: weights.macd },
-      { id: 'regression', lens: 'quant', label: 'Log-Reg ±2σ', score: breakoutFactor, maxWeight: weights.breakout },
+      { id: 'regression', lens: 'quant', label: isWeekly ? 'Power-Law ±2σ' : 'Log-Reg ±2σ', score: breakoutFactor, maxWeight: weights.breakout },
       { id: 'derivatives', lens: 'quant', label: 'Perp Crowding', score: derivFactor, maxWeight: weights.derivatives },
       { id: 'sentiment', lens: 'quant', label: 'Sentiment Z', score: sentimentFactor, maxWeight: weights.sentiment }
     ];
@@ -1285,7 +1493,7 @@
     let regime = 'RANGING';
     if (adxVal > 25) regime = adxVal > 35 ? 'STRONG_TREND' : 'TRENDING';
 
-    // Map pivots & signals directly onto each bar for O(1) rendering
+    // Map pivots, signals, HMM posteriors, and GARCH vol onto each chart bar
     const highMap = new Map();
     patterns.majorHighs.forEach(h => highMap.set(h.localIndex, h));
     const lowMap = new Map();
@@ -1293,11 +1501,25 @@
     const sigMap = new Map();
     patterns.signals.forEach(s => sigMap.set(s.localIndex, s));
 
+    const hmmSlice = hmm?.series ? hmm.series.slice(sliceStartIndex) : null;
+    const garchVolSlice = garch?.volSeriesAnn ? garch.volSeriesAnn.slice(sliceStartIndex) : null;
+
     const processed = slice.map((d, i) => {
-      const ml = trend.slope * i + trend.intercept;
+      let midVal, upperVal, lowerVal;
+      if (powerLaw) {
+        const ml = powerLaw.slope * powerLaw.logDays[i] + powerLaw.intercept;
+        midVal = Math.exp(ml);
+        upperVal = Math.exp(ml + 2.0 * powerLaw.sigma);
+        lowerVal = Math.exp(ml - 2.0 * powerLaw.sigma);
+      } else {
+        const ml = trend.slope * i + trend.intercept;
+        midVal = Math.exp(ml);
+        upperVal = Math.exp(ml + 2.0 * trend.sigma);
+        lowerVal = Math.exp(ml - 2.0 * trend.sigma);
+      }
+
       let resY = null;
       let supY = null;
-
       if (patterns.resLine && i >= patterns.resLine.p1.localIndex) {
         const anchor = patterns.resLine.p1.base ?? patterns.resLine.p1.high;
         resY = anchor + patterns.resLine.slope * (i - patterns.resLine.p1.localIndex);
@@ -1310,13 +1532,14 @@
       const sig = sigMap.get(i);
       const pHigh = highMap.get(i);
       const pLow = lowMap.get(i);
+      const hmmBar = hmmSlice ? hmmSlice[i] : null;
 
       return {
         ...d,
         _align: 0,
-        trendMid: Math.exp(ml),
-        trendUpper: Math.exp(ml + 2.0 * trend.sigma),
-        trendLower: Math.exp(ml - 2.0 * trend.sigma),
+        trendMid: midVal,
+        trendUpper: upperVal,
+        trendLower: lowerVal,
         formationRes: resY,
         formationSup: supY,
         signalType: sig?.type || null,
@@ -1328,10 +1551,15 @@
         macdHist: macdSlice[i]?.histogram ?? 0,
         macdSignal: macdSlice[i]?.signal ?? 0,
         macdLine: macdSlice[i]?.macd ?? 0,
-        ema9: ema9Slice[i],
-        sma50: sma50Slice[i],
-        sma200: sma200Slice[i],
-        emaLine: maLineSlice[i]
+        ema9: emaFastSlice[i],
+        sma50: smaMidSlice[i],
+        sma200: smaSlowSlice[i],
+        emaLine: maLineSlice[i],
+        hmmBullProb: hmmBar ? Number((hmmBar.bullProb * 100).toFixed(1)) : 33.3,
+        hmmChopProb: hmmBar ? Number((hmmBar.chopProb * 100).toFixed(1)) : 33.3,
+        hmmBearProb: hmmBar ? Number((hmmBar.bearProb * 100).toFixed(1)) : 33.4,
+        hmmState: hmmBar ? hmmBar.state : 'CHOP',
+        garchVolAnn: garchVolSlice ? garchVolSlice[i] : null
       };
     });
 
@@ -1346,7 +1574,7 @@
       patterns, currentTrendFilter
     );
 
-    const backtestStats = runBacktest(data, backtestSignals, atrFull, tfConfig.days, regime);
+    const backtestStats = runBacktest(data, backtestSignals, atrFull, isWeekly ? 120 : tfConfig.days, regime);
     const velocity = adxSlope > 0 ? 'Accelerating' : 'Decelerating';
 
     // Smart-money trend over recent 14D vs prior 14D (when available)
@@ -1371,8 +1599,7 @@
       }
     }
 
-    // Classical polarity-accurate S/R clusters:
-    // Levels below spot act as Support (S1 = closest); levels above spot act as Resistance (R1 = closest)
+    // Classical polarity-accurate S/R clusters
     const allPivotClusters = [
       ...patterns.supLevels.map(s => ({ ...s, origin: 'support' })),
       ...patterns.resLevels.map(r => ({ ...r, origin: 'resistance' }))
@@ -1394,7 +1621,6 @@
       return picked;
     };
 
-    // Prefer strongest nearby clusters below spot for Support, above spot for Resistance
     const belowCandidates = allPivotClusters.filter(l => l.price < current * 0.992);
     const aboveCandidates = allPivotClusters.filter(l => l.price > current * 1.008);
 
@@ -1402,17 +1628,19 @@
       belowCandidates,
       (a, b) => (b.strength - a.strength) || (b.price - a.price),
       3
-    ).sort((a, b) => b.price - a.price); // S1 closest below spot
+    ).sort((a, b) => b.price - a.price);
 
     const smartResistances = pickCleanLevels(
       aboveCandidates,
       (a, b) => (b.strength - a.strength) || (a.price - b.price),
       3
-    ).sort((a, b) => a.price - b.price); // R1 closest above spot
+    ).sort((a, b) => a.price - b.price);
 
     const regression = {
+      isPowerLaw: Boolean(powerLaw),
+      powerExponent: powerLaw ? powerLaw.slope : null,
       slopeAnnualPct: trendSlopeAnnual,
-      rSquared: trend.rSquared || 0,
+      rSquared: regR2,
       zDistance,
       fairValue,
       upperBand,
@@ -1421,10 +1649,10 @@
     };
 
     const analystBrief = generateAnalystBrief({
-      current, tfConfig, structure, formation, currentTrendFilter,
+      current, tfConfig, structure, formation, candlePattern, currentTrendFilter,
       smartSupports, smartResistances, regression, regime, adx: adxVal,
-      velocity, rsi, lastFgZ, lastGtZ, fundingStats, fundingExtreme,
-      tradeSetups, vpStats
+      velocity, lastFgZ, fundingStats, fundingExtreme,
+      tradeSetups, vpStats, mlPack
     });
 
     const hasPositioningHistory = processed.some(
@@ -1435,15 +1663,19 @@
     return {
       timeframeName,
       tfConfig,
+      isWeekly,
       data: processed,
       vp,
       vpStats,
       patterns,
       structure,
       formation,
+      candlePattern,
+      halvingMarkers,
       regression,
       factors,
       analystBrief,
+      mlPack,
       current,
       change24hPct,
       score,
@@ -1489,6 +1721,9 @@
     findPatterns,
     classifyMarketStructure,
     classifyFormation,
+    detectCandlestickPattern,
+    calculatePowerLaw,
+    prepareDatasetMl,
     findFibSwing,
     calculateFibLevels,
     calculateTradeSetups,

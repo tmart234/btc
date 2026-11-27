@@ -1,20 +1,21 @@
 /**
  * Bitcoin AI Analyst - Main Application
- * Orchestrates multi-timeframe Classical TA + Quantitative AI analysis,
- * pixel-aligned synchronized chart panes, and dual-lens research desk.
+ * Orchestrates 4-horizon (Short 90D, Medium 1Y, Long 3Y, Secular 5Y+ Weekly)
+ * Classical TA + Open-Source In-Browser ML (HMM, GARCH, GBDT, TensorFlow.js),
+ * pixel-aligned synchronized chart stack, and dual-lens research desk.
  */
 (function() {
   'use strict';
 
   const React = window.React;
   const ReactDOM = window.ReactDOM;
-  const { useState, useEffect, useMemo, useCallback } = React;
+  const { useState, useEffect, useMemo, useCallback, useRef } = React;
 
   if (!React || !ReactDOM) {
     throw new Error('Missing React/ReactDOM globals.');
   }
 
-  const { config, utils, api, analysis, components } = window.BTC;
+  const { config, utils, api, analysis, ml, components } = window.BTC;
   const {
     CHART_GEOMETRY,
     icons,
@@ -22,19 +23,19 @@
     MultiTimeframeStrip,
     MainChartOverlay,
     MainChartTooltip,
-    SubPaneTooltip,
     AnalystSynthesisPanel,
     FactorAttributionPanel,
     TradePlanPanel,
     DerivativesDeskPanel,
     ClassicalLevelsPanel,
-    BacktestAuditPanel
+    BacktestAuditPanel,
+    MlModelLabPanel
   } = components;
 
   const {
-    Line, XAxis, YAxis, CartesianGrid, Tooltip,
+    Line, Area, XAxis, YAxis, CartesianGrid, Tooltip,
     ResponsiveContainer, ReferenceLine, ReferenceArea,
-    ComposedChart, Bar, Label, Cell, Customized
+    ComposedChart, Bar, Cell, Customized
   } = recharts;
 
   const App = () => {
@@ -54,6 +55,7 @@
     });
 
     const [marketData, setMarketData] = useState(null);
+    const [weeklyData, setWeeklyData] = useState(null);
     const [dataSources, setDataSources] = useState(null);
     const [marketError, setMarketError] = useState(null);
     const [derivatives, setDerivatives] = useState(null);
@@ -62,12 +64,15 @@
     const [isRefreshing, setIsRefreshing] = useState(false);
     const [lastUpdated, setLastUpdated] = useState(null);
 
+    // Per-horizon live TensorFlow.js training state & cache
+    const [tfjsByTf, setTfjsByTf] = useState({});
+    const tfjsRunIdRef = useRef(0);
+
     const loadAllData = useCallback(async (isManual = false) => {
       if (isManual) setIsRefreshing(true);
       setMarketError(null);
 
       try {
-        // Fast direct-CORS feeds (Spot OHLCV, OKX Funding & OI, Deribit Perp, Fear & Greed, Google Trends)
         const [marketRes, rtFund, perpSnap] = await Promise.all([
           api.fetchMarketData(),
           api.fetchRealTimeFunding(),
@@ -78,8 +83,10 @@
           setMarketError('Market data unavailable. All spot OHLCV providers failed or rate-limited.');
         } else {
           setMarketData(marketRes.data);
+          setWeeklyData(marketRes.weeklyData || null);
           setDataSources(marketRes.sources);
           setLastUpdated(new Date());
+          setTfjsByTf({}); // trigger fresh TF.js training on refreshed data
         }
 
         if (rtFund) setFundingRealTime(rtFund);
@@ -91,7 +98,7 @@
         setIsRefreshing(false);
       }
 
-      // Opportunistic non-blocking positioning enrichment (when regional endpoints permit)
+      // Opportunistic non-blocking positioning enrichment
       Promise.all([
         api.fetchBinanceGlobal(),
         api.fetchBinanceTop(),
@@ -127,28 +134,98 @@
       return () => clearInterval(interval);
     }, [loadAllData]);
 
-    // Analyze ALL THREE horizons simultaneously so Short / Medium / Long verdicts are always visible
+    // Precompute shared HMM + GARCH + Feature Matrix once per dataset (Daily and 9Y Weekly)
+    const dailyMlCache = useMemo(() => {
+      if (!marketData || !marketData.length) return null;
+      return analysis.prepareDatasetMl(marketData, 'daily');
+    }, [marketData]);
+
+    const weeklyMlCache = useMemo(() => {
+      if (!weeklyData || !weeklyData.length) return null;
+      return analysis.prepareDatasetMl(weeklyData, 'weekly');
+    }, [weeklyData]);
+
+    // Analyze ALL FOUR horizons simultaneously (Short 90D, Medium 1Y, Long 3Y, Secular 5Y+ Weekly)
     const analyses = useMemo(() => {
       if (!marketData || !marketData.length) return null;
       const out = {};
       config.TIMEFRAME_ORDER.forEach((key) => {
+        const tfCfg = config.TIMEFRAMES[key];
+        const isWeekly = tfCfg.barUnit === 'weekly';
+        const dataset = isWeekly ? (weeklyData || marketData) : marketData;
+        const mlCache = isWeekly ? weeklyMlCache : dailyMlCache;
+        if (!dataset || !dataset.length) return;
         out[key] = analysis.analyzeTimeframe(
-          marketData,
-          config.TIMEFRAMES[key],
+          dataset,
+          tfCfg,
           derivatives,
           fundingRealTime,
-          perpSnapshot
+          perpSnapshot,
+          mlCache
         );
       });
       return out;
-    }, [marketData, derivatives, fundingRealTime, perpSnapshot]);
+    }, [marketData, weeklyData, dailyMlCache, weeklyMlCache, derivatives, fundingRealTime, perpSnapshot]);
 
-    const active = analyses ? analyses[timeframe] : null;
+    const active = analyses ? (analyses[timeframe] || analyses.medium) : null;
 
-    // Reset hover & default derivative pane mode cleanly when changing horizon
+    // Live asynchronous TensorFlow.js Neural Net training for active horizon
+    const runTfjsForHorizon = useCallback((tfKey, analysisObj) => {
+      if (!ml || !analysisObj?.mlPack?.featurePack) return;
+      const runId = ++tfjsRunIdRef.current;
+
+      setTfjsByTf((prev) => ({
+        ...prev,
+        [tfKey]: { status: 'training', epoch: 1, totalEpochs: 18, loss: null }
+      }));
+
+      setTimeout(async () => {
+        try {
+          const res = await ml.trainTfjsNeuralNet(
+            analysisObj.mlPack.featurePack,
+            analysisObj.tfConfig.forecastHorizon,
+            (prog) => {
+              if (tfjsRunIdRef.current !== runId) return;
+              setTfjsByTf((prev) => ({
+                ...prev,
+                [tfKey]: { status: 'training', ...prog }
+              }));
+            }
+          );
+          if (tfjsRunIdRef.current !== runId) return;
+          setTfjsByTf((prev) => ({ ...prev, [tfKey]: res }));
+        } catch (err) {
+          console.warn('[TF.js] training failed', err);
+          if (tfjsRunIdRef.current !== runId) return;
+          setTfjsByTf((prev) => ({
+            ...prev,
+            [tfKey]: { status: 'unavailable', error: 'Browser neural training error' }
+          }));
+        }
+      }, 60);
+    }, []);
+
+    useEffect(() => {
+      if (!active) return;
+      const existing = tfjsByTf[timeframe];
+      if (!existing) {
+        runTfjsForHorizon(timeframe, active);
+      }
+    }, [active, timeframe, tfjsByTf, runTfjsForHorizon]);
+
+    const handleRetrainTfjs = useCallback(() => {
+      if (!active) return;
+      runTfjsForHorizon(timeframe, active);
+    }, [active, timeframe, runTfjsForHorizon]);
+
+    // Switch horizon & apply smart default scale (Log for 5Y+ Secular, Linear for shorter frames)
     const handleSelectTimeframe = useCallback((tfKey) => {
       setTimeframe(tfKey);
       setHoverIndex(null);
+      const tfCfg = config.TIMEFRAMES[tfKey];
+      if (tfCfg?.defaultScale) {
+        setYScale(tfCfg.defaultScale);
+      }
       if (analyses?.[tfKey]) {
         if (tfKey === 'short' && analyses[tfKey].hasPositioningHistory) {
           setDerivMode('positioning');
@@ -187,8 +264,14 @@
         return [1, 100000];
       }
 
-      const padLow = yScale === 'log' ? minVal * 0.90 : minVal * 0.94;
-      const padHigh = yScale === 'log' ? maxVal * 1.10 : maxVal * 1.06;
+      if (yScale === 'log') {
+        const domainMin = Math.max(500, Math.floor((minVal * 0.85) / 500) * 500);
+        const domainMax = Math.ceil((maxVal * 1.15) / 1000) * 1000;
+        return [domainMin, domainMax];
+      }
+
+      const padLow = minVal * 0.94;
+      const padHigh = maxVal * 1.06;
       const roundStep = maxVal > 20000 ? 1000 : 500;
       const domainMin = Math.max(100, Math.floor(padLow / roundStep) * roundStep);
       const domainMax = Math.ceil(padHigh / roundStep) * roundStep;
@@ -233,7 +316,7 @@
           <div className="state-card">
             <div className="spinner" aria-hidden="true" />
             <h2>BTC / USD Research Desk</h2>
-            <p>Calibrating classical structure, log-regression channels, and multi-horizon signals…</p>
+            <p>Calibrating 4-horizon classical structure, Gaussian HMM, GARCH(1,1), and walk-forward GBDT…</p>
           </div>
         </div>
       );
@@ -245,9 +328,17 @@
     const barChg = displayBar.open > 0 ? (displayBar.close - displayBar.open) / displayBar.open : 0;
     const isBarUp = displayBar.close >= displayBar.open;
 
-    // 24h spot metrics from latest daily bar
-    const spotUp = active.change24hPct >= 0;
-    const histBarSize = chartData.length > 600 ? 1.5 : chartData.length > 200 ? 2.5 : 5;
+    // Masthead spot telemetry always sourced from daily data for exact 24h metrics
+    const dailyRef = analyses.medium || active;
+    const dailyLast = dailyRef.data[dailyRef.data.length - 1];
+    const spotUp = dailyRef.change24hPct >= 0;
+
+    const histBarSize = chartData.length > 600 ? 1.5 : chartData.length > 200 ? 2.4 : 5;
+    const maLabels = active.tfConfig.maLabels || { fast: '9E', mid: '50S', slow: '200S' };
+
+    // HMM status badge on hovered/latest bar
+    const curHmmState = displayBar.hmmState || 'CHOP';
+    const hmmStatusCls = curHmmState === 'BULL' ? 'bull' : curHmmState === 'BEAR' ? 'bear' : 'warn';
 
     // RSI status badge
     const curRsi = displayBar.rsi;
@@ -279,18 +370,15 @@
 
     const layerDefs = [
       { key: 'structure', label: 'Trendlines & Dow', color: '#1e4b8f' },
-      { key: 'mas',       label: 'MAs (9/50/200)',   color: '#a86408' },
+      { key: 'mas',       label: `MAs (${maLabels.fast}/${maLabels.mid}/${maLabels.slow})`, color: '#a86408' },
       { key: 'srFib',     label: 'S/R & Fib',        color: '#0d7a59' },
-      { key: 'aiChannel', label: 'AI ±2σ Channel',   color: '#0f627a' },
+      { key: 'aiChannel', label: active.isWeekly ? 'Power-Law ±2σ' : 'AI ±2σ Channel', color: '#0f627a' },
       { key: 'signals',   label: 'Signals & Plan',   color: '#c23531' },
       { key: 'vpvr',      label: 'Volume Profile',   color: '#4a535e' }
     ];
 
-    // Custom right Y-axis tick highlighter for near S/R prices
     const renderPriceTick = ({ x, y, payload }) => {
       const val = payload.value;
-      const isNearRes = layers.srFib && active.smartResistances.some(r => Math.abs(r.price - val) / val < 0.018);
-      const isNearSup = layers.srFib && active.smartSupports.some(s => Math.abs(s.price - val) / val < 0.018);
       return (
         <text
           x={x + 6}
@@ -299,8 +387,8 @@
           textAnchor="start"
           fontSize={10}
           fontFamily="IBM Plex Mono, monospace"
-          fontWeight={isNearRes || isNearSup ? '700' : '500'}
-          fill={isNearRes ? '#c23531' : isNearSup ? '#0d7a59' : '#79828d'}
+          fontWeight="500"
+          fill="#79828d"
         >
           ${Number(val).toLocaleString()}
         </text>
@@ -321,13 +409,18 @@
         smartSupports={active.smartSupports}
         smartResistances={active.smartResistances}
         fib={active.fib}
+        halvingMarkers={active.halvingMarkers}
         score={active.score}
       />
     );
 
     const feedLabel = dataSources
-      ? `${dataSources.spot} · ${dataSources.funding} · ${dataSources.sentiment}`
+      ? `${dataSources.spot} (1D + 9Y 1W) · ${dataSources.funding} · ${dataSources.sentiment}`
       : 'Live Market Feeds';
+
+    const spanLabel = active.isWeekly
+      ? `${active.tfConfig.label} Weekly (${chartData.length}W · ${(chartData.length / 52).toFixed(1)}Y)`
+      : `${active.tfConfig.label} Daily (${active.tfConfig.days}D)`;
 
     return (
       <div className="app-shell">
@@ -340,14 +433,14 @@
               </span>
               BTC / USD
             </h1>
-            <span className="brand-subtitle">Classical Charting × Quantitative AI Desk</span>
+            <span className="brand-subtitle">Classical Charting × Open-Source ML Desk</span>
           </div>
 
           <div className="ticker-cluster">
             <div className="spot-readout">
-              <span className="spot-price">{utils.formatPrice(active.current)}</span>
+              <span className="spot-price">{utils.formatPrice(dailyRef.current)}</span>
               <span className={`spot-delta ${spotUp ? 'up' : 'down'}`}>
-                {utils.formatSignedPct(active.change24hPct, 2)}
+                {utils.formatSignedPct(dailyRef.change24hPct, 2)}
               </span>
             </div>
 
@@ -355,16 +448,18 @@
               <div className="mh-stat">
                 <span className="mh-stat-label">Day Range</span>
                 <span className="mh-stat-val">
-                  {utils.formatPrice(lastBar.low)} – {utils.formatPrice(lastBar.high)}
+                  {utils.formatPrice(dailyLast.low)} – {utils.formatPrice(dailyLast.high)}
                 </span>
               </div>
               <div className="mh-stat">
                 <span className="mh-stat-label">24h Spot Vol</span>
-                <span className="mh-stat-val">{utils.formatCompactUsd(lastBar.volume)}</span>
+                <span className="mh-stat-val">{utils.formatCompactUsd(dailyLast.volume)}</span>
               </div>
               <div className="mh-stat">
-                <span className="mh-stat-label">ATR (14)</span>
-                <span className="mh-stat-val">{(active.atrPct * 100).toFixed(2)}%</span>
+                <span className="mh-stat-label">GARCH Ann Vol</span>
+                <span className="mh-stat-val">
+                  {active.mlPack?.garch ? `${(active.mlPack.garch.currentVolAnn * 100).toFixed(1)}%` : `${(active.atrPct * 100).toFixed(2)}%`}
+                </span>
               </div>
             </div>
           </div>
@@ -386,26 +481,29 @@
           </div>
         </header>
 
-        {/* MULTI-TIMEFRAME VERDICT STRIP (SHORT / MEDIUM / LONG — BUY / SELL / HOLD) */}
+        {/* 4-HORIZON MULTI-TIMEFRAME VERDICT STRIP (SHORT / MEDIUM / LONG / SECULAR 5Y+) */}
         <MultiTimeframeStrip
           analyses={analyses}
           activeTimeframe={timeframe}
           onSelect={handleSelectTimeframe}
         />
 
-        {/* MAIN WORKSPACE: ALIGNED CHART STACK + DUAL-LENS RESEARCH RAIL */}
+        {/* MAIN WORKSPACE: 6-PANE ALIGNED CHART STACK + DUAL-LENS RESEARCH RAIL */}
         <main className="workspace-grid">
           <section className="chart-stack-frame" aria-label="Technical Analysis Chart and Aligned Signal Sub-Panes">
             {/* CHART TOOLBAR */}
             <div className="chart-toolbar">
               <div className="chart-toolbar-left">
-                <span className="chart-title">
-                  {active.tfConfig.label} Daily ({active.tfConfig.days}D)
-                </span>
+                <span className="chart-title">{spanLabel}</span>
                 <span className="formation-tag">{active.formation.name}</span>
                 <span className="regime-tag">
                   {active.regime.replace('_', ' ')} · {active.velocity}
                 </span>
+                {active.candlePattern && (
+                  <span className={`candlestick-badge ${active.candlePattern.bias}`}>
+                    {active.candlePattern.name}
+                  </span>
+                )}
               </div>
 
               <div className="chart-toolbar-controls">
@@ -490,22 +588,22 @@
                   <>
                     <span className="ma-legend-item">
                       <span className="legend-line" style={{ background: '#b45309' }} />
-                      9E {utils.formatPrice(displayBar.ema9)}
+                      {maLabels.fast} {utils.formatPrice(displayBar.ema9)}
                     </span>
                     <span className="ma-legend-item">
                       <span className="legend-line" style={{ background: '#1e4b8f' }} />
-                      50S {utils.formatPrice(displayBar.sma50)}
+                      {maLabels.mid} {utils.formatPrice(displayBar.sma50)}
                     </span>
                     <span className="ma-legend-item">
                       <span className="legend-line" style={{ background: '#14171a' }} />
-                      200S {utils.formatPrice(displayBar.sma200)}
+                      {maLabels.slow} {utils.formatPrice(displayBar.sma200)}
                     </span>
                   </>
                 )}
                 {layers.aiChannel && Number.isFinite(displayBar.trendMid) && (
                   <span className="ma-legend-item">
                     <span className="legend-line dashed" style={{ color: '#0f627a' }} />
-                    AI Reg {utils.formatPrice(displayBar.trendMid)}
+                    {active.isWeekly ? 'Power Law' : 'AI Reg'} {utils.formatPrice(displayBar.trendMid)}
                   </span>
                 )}
               </div>
@@ -546,7 +644,7 @@
                       cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }}
                     />
 
-                    {/* Fibonacci Golden Pocket (0.500 - 0.618) + Retracement Guide Lines (labels rendered collision-free in overlay) */}
+                    {/* Fibonacci Golden Pocket & Guide Lines */}
                     {layers.srFib && active.fib?.goldenPocket && (
                       <ReferenceArea
                         yAxisId="price"
@@ -569,7 +667,7 @@
                       />
                     ))}
 
-                    {/* Horizontal Classical S/R Cluster Lines */}
+                    {/* Polarity-Accurate Classical S/R Cluster Lines */}
                     {layers.srFib && active.smartSupports.map((s, i) => (
                       <ReferenceLine
                         key={`sup-${i}`}
@@ -593,7 +691,7 @@
                       />
                     ))}
 
-                    {/* Volume Histogram along bottom 18% of main chart (also locks Band X-Scale) */}
+                    {/* Volume Histogram along bottom 18% (locks Recharts Band X-Scale) */}
                     <Bar
                       yAxisId="vol"
                       dataKey="volume"
@@ -609,116 +707,36 @@
                       ))}
                     </Bar>
 
-                    {/* Custom SVG Layer: AI Envelope, VPVR + POC, OHLC Candles, Collision-Free S/R & Fib Pills, Dow Pivots, SVG Buy/Sell Arrows, Trade Plan */}
+                    {/* Custom SVG Overlay: Halvings, AI/Power-Law Band, VPVR+POC, Candles, S/R+Fib Pills, Dow Pivots, Buy/Sell Arrows, Plan */}
                     <Customized component={renderMainOverlay} />
 
-                    {/* AI Robust Log-Linear Regression ±2σ Channel Lines */}
+                    {/* AI Robust Log-Regression / Secular Power-Law ±2σ Lines */}
                     {layers.aiChannel && (
                       <>
-                        <Line
-                          yAxisId="price"
-                          type="monotone"
-                          dataKey="trendUpper"
-                          stroke="#0f627a"
-                          strokeWidth={1.15}
-                          dot={false}
-                          strokeDasharray="4 4"
-                          strokeOpacity={0.65}
-                          isAnimationActive={false}
-                        />
-                        <Line
-                          yAxisId="price"
-                          type="monotone"
-                          dataKey="trendMid"
-                          stroke="#0f627a"
-                          strokeWidth={1.1}
-                          dot={false}
-                          strokeDasharray="2 4"
-                          strokeOpacity={0.5}
-                          isAnimationActive={false}
-                        />
-                        <Line
-                          yAxisId="price"
-                          type="monotone"
-                          dataKey="trendLower"
-                          stroke="#0f627a"
-                          strokeWidth={1.15}
-                          dot={false}
-                          strokeDasharray="4 4"
-                          strokeOpacity={0.65}
-                          isAnimationActive={false}
-                        />
+                        <Line yAxisId="price" type="monotone" dataKey="trendUpper" stroke="#0f627a" strokeWidth={1.15} dot={false} strokeDasharray="4 4" strokeOpacity={0.65} isAnimationActive={false} />
+                        <Line yAxisId="price" type="monotone" dataKey="trendMid" stroke="#0f627a" strokeWidth={1.1} dot={false} strokeDasharray="2 4" strokeOpacity={0.5} isAnimationActive={false} />
+                        <Line yAxisId="price" type="monotone" dataKey="trendLower" stroke="#0f627a" strokeWidth={1.15} dot={false} strokeDasharray="4 4" strokeOpacity={0.65} isAnimationActive={false} />
                       </>
                     )}
 
                     {/* Classical Multi-Touch Resistance & Support Trendlines */}
                     {layers.structure && (
                       <>
-                        <Line
-                          yAxisId="price"
-                          type="linear"
-                          dataKey="formationRes"
-                          stroke="#c23531"
-                          strokeWidth={1.8}
-                          dot={false}
-                          connectNulls
-                          strokeOpacity={0.88}
-                          isAnimationActive={false}
-                        />
-                        <Line
-                          yAxisId="price"
-                          type="linear"
-                          dataKey="formationSup"
-                          stroke="#0d7a59"
-                          strokeWidth={1.8}
-                          dot={false}
-                          connectNulls
-                          strokeOpacity={0.88}
-                          isAnimationActive={false}
-                        />
+                        <Line yAxisId="price" type="linear" dataKey="formationRes" stroke="#c23531" strokeWidth={1.8} dot={false} connectNulls strokeOpacity={0.88} isAnimationActive={false} />
+                        <Line yAxisId="price" type="linear" dataKey="formationSup" stroke="#0d7a59" strokeWidth={1.8} dot={false} connectNulls strokeOpacity={0.88} isAnimationActive={false} />
                       </>
                     )}
 
-                    {/* Classical Moving Averages (9 EMA, 50 SMA, 200 SMA) */}
+                    {/* Classical Moving Averages (9E/50S/200S Daily OR 21W/50W/200W Weekly) */}
                     {layers.mas && (
                       <>
-                        <Line
-                          yAxisId="price"
-                          type="monotone"
-                          dataKey="ema9"
-                          stroke="#b45309"
-                          strokeWidth={1.15}
-                          dot={false}
-                          connectNulls
-                          strokeOpacity={0.85}
-                          isAnimationActive={false}
-                        />
-                        <Line
-                          yAxisId="price"
-                          type="monotone"
-                          dataKey="sma50"
-                          stroke="#1e4b8f"
-                          strokeWidth={1.4}
-                          dot={false}
-                          connectNulls
-                          strokeOpacity={0.88}
-                          isAnimationActive={false}
-                        />
-                        <Line
-                          yAxisId="price"
-                          type="monotone"
-                          dataKey="sma200"
-                          stroke="#14171a"
-                          strokeWidth={1.55}
-                          dot={false}
-                          connectNulls
-                          strokeOpacity={0.8}
-                          isAnimationActive={false}
-                        />
+                        <Line yAxisId="price" type="monotone" dataKey="ema9" stroke="#b45309" strokeWidth={1.15} dot={false} connectNulls strokeOpacity={0.85} isAnimationActive={false} />
+                        <Line yAxisId="price" type="monotone" dataKey="sma50" stroke="#1e4b8f" strokeWidth={1.4} dot={false} connectNulls strokeOpacity={0.88} isAnimationActive={false} />
+                        <Line yAxisId="price" type="monotone" dataKey="sma200" stroke="#14171a" strokeWidth={1.6} dot={false} connectNulls strokeOpacity={0.82} isAnimationActive={false} />
                       </>
                     )}
 
-                    {/* Close Price Line (Visible in Line mode, transparent anchor in Candles mode for active hover dot) */}
+                    {/* Close Anchor Line */}
                     <Line
                       yAxisId="price"
                       type="monotone"
@@ -734,7 +752,67 @@
               </div>
             </div>
 
-            {/* PANE 2: CLASSICAL MOMENTUM — RSI (14) & ADX (14) */}
+            {/* PANE 2 (NEW): MODERN ML — 3-STATE GAUSSIAN HMM CAUSAL REGIME POSTERIOR RIBBON */}
+            <div className="chart-pane" id="pane-hmm-regime">
+              <div className="pane-header">
+                <div className="pane-title-group">
+                  <span className="pane-title">HMM Latent Regime Posteriors</span>
+                  <span className="pane-lens-tag quant">Gaussian HMM</span>
+                  <div className="pane-readouts">
+                    <span className="pane-readout-item">
+                      <span className="legend-line" style={{ background: '#0d7a59' }} />
+                      Bull {displayBar.hmmBullProb}%
+                    </span>
+                    <span className="pane-readout-item">
+                      <span className="legend-line" style={{ background: '#c59122' }} />
+                      Chop {displayBar.hmmChopProb}%
+                    </span>
+                    <span className="pane-readout-item">
+                      <span className="legend-line" style={{ background: '#c23531' }} />
+                      Bear {displayBar.hmmBearProb}%
+                    </span>
+                  </div>
+                </div>
+                <span className={`pane-status ${hmmStatusCls}`}>State: {curHmmState}</span>
+              </div>
+
+              <div className="pane-body-hmm">
+                <ResponsiveContainer width="100%" height="100%">
+                  <ComposedChart
+                    data={chartData}
+                    syncId="btc-sync"
+                    margin={CHART_GEOMETRY.MARGIN_SUB}
+                    onMouseMove={handleChartMouseMove}
+                    onMouseLeave={handleChartMouseLeave}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" vertical={true} stroke="#efede6" />
+                    <XAxis dataKey="date" ticks={sharedXTicks} interval={0} hide padding={{ left: 0, right: 0 }} />
+                    <YAxis
+                      yAxisId="hmm"
+                      orientation="right"
+                      width={CHART_GEOMETRY.Y_AXIS_WIDTH}
+                      domain={[0, 100]}
+                      ticks={[0, 50, 100]}
+                      axisLine={{ stroke: '#ece9e1' }}
+                      tickLine={false}
+                      tick={{ fontSize: 9, fill: '#79828d', fontFamily: 'IBM Plex Mono' }}
+                      tickFormatter={(v) => `${v}%`}
+                    />
+                    <Tooltip
+                      cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }}
+                      content={() => null}
+                    />
+                    {/* Invisible bar locks identical Recharts band X-scale */}
+                    <Bar yAxisId="hmm" dataKey="_align" barSize={1} fill="transparent" isAnimationActive={false} />
+                    <Area yAxisId="hmm" stackId="hmm" type="monotone" dataKey="hmmBullProb" stroke="none" fill="#0d7a59" fillOpacity={0.55} isAnimationActive={false} />
+                    <Area yAxisId="hmm" stackId="hmm" type="monotone" dataKey="hmmChopProb" stroke="none" fill="#d4a02c" fillOpacity={0.48} isAnimationActive={false} />
+                    <Area yAxisId="hmm" stackId="hmm" type="monotone" dataKey="hmmBearProb" stroke="none" fill="#c23531" fillOpacity={0.55} isAnimationActive={false} />
+                  </ComposedChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            {/* PANE 3: CLASSICAL MOMENTUM — RSI (14) & ADX (14) */}
             <div className="chart-pane" id="pane-rsi-adx">
               <div className="pane-header">
                 <div className="pane-title-group">
@@ -775,11 +853,7 @@
                       tickLine={false}
                       tick={{ fontSize: 9.5, fill: '#79828d', fontFamily: 'IBM Plex Mono' }}
                     />
-                    <Tooltip
-                      cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }}
-                      content={() => null}
-                    />
-                    {/* Invisible bar locks identical Recharts band scale with main chart */}
+                    <Tooltip cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }} content={() => null} />
                     <Bar yAxisId="rsi" dataKey="_align" barSize={1} fill="transparent" isAnimationActive={false} />
                     <ReferenceArea yAxisId="rsi" y1={30} y2={70} fill="#1e4b8f" fillOpacity={0.035} />
                     <ReferenceLine yAxisId="rsi" y={70} stroke="#c23531" strokeDasharray="3 3" strokeOpacity={0.45} />
@@ -792,7 +866,7 @@
               </div>
             </div>
 
-            {/* PANE 3: CLASSICAL TREND IMPULSE — MACD (12, 26, 9) */}
+            {/* PANE 4: CLASSICAL TREND IMPULSE — MACD (12, 26, 9) */}
             <div className="chart-pane" id="pane-macd">
               <div className="pane-header">
                 <div className="pane-title-group">
@@ -837,10 +911,7 @@
                       tick={{ fontSize: 9.5, fill: '#79828d', fontFamily: 'IBM Plex Mono' }}
                       tickFormatter={(v) => Math.abs(v) >= 1000 ? `${(v / 1000).toFixed(1)}k` : v.toFixed(0)}
                     />
-                    <Tooltip
-                      cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }}
-                      content={() => null}
-                    />
+                    <Tooltip cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }} content={() => null} />
                     <ReferenceLine yAxisId="macd" y={0} stroke="#cbc6ba" strokeDasharray="3 3" />
                     <Bar yAxisId="macd" dataKey="macdHist" barSize={histBarSize} isAnimationActive={false}>
                       {chartData.map((entry, idx) => (
@@ -858,7 +929,7 @@
               </div>
             </div>
 
-            {/* PANE 4: DERIVATIVES MICROSTRUCTURE — FUNDING RATE / OI & WHALE L/S */}
+            {/* PANE 5: DERIVATIVES MICROSTRUCTURE — FUNDING RATE / OI & WHALE L/S */}
             <div className="chart-pane" id="pane-derivatives">
               <div className="pane-header">
                 <div className="pane-title-group">
@@ -884,6 +955,7 @@
                     ) : (
                       <span className="pane-readout-item">
                         8h {utils.formatPercent(displayBar.fundingRate, 4)}
+                        {(active.isWeekly || active.tfConfig.days > 400) && ' · 12M Deribit Window'}
                       </span>
                     )}
                   </div>
@@ -946,10 +1018,7 @@
                         tick={{ fontSize: 9.5, fill: '#79828d', fontFamily: 'IBM Plex Mono' }}
                         tickFormatter={(v) => `${v.toFixed(1)}x`}
                       />
-                      <Tooltip
-                        cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }}
-                        content={() => null}
-                      />
+                      <Tooltip cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }} content={() => null} />
                       <Bar yAxisId="ratio" dataKey="_align" barSize={1} fill="transparent" isAnimationActive={false} />
                       <Line yAxisId="oi" type="monotone" dataKey="openInterestUsd" stroke="#0d7a59" strokeWidth={1.1} dot={false} strokeOpacity={0.65} connectNulls isAnimationActive={false} />
                       <Line yAxisId="ratio" type="monotone" dataKey="globalLsRatio" stroke="#1e4b8f" strokeWidth={1.3} dot={false} connectNulls isAnimationActive={false} />
@@ -976,10 +1045,7 @@
                         tick={{ fontSize: 9.5, fill: '#79828d', fontFamily: 'IBM Plex Mono' }}
                         tickFormatter={(v) => `${(v * 100).toFixed(2)}%`}
                       />
-                      <Tooltip
-                        cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }}
-                        content={() => null}
-                      />
+                      <Tooltip cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }} content={() => null} />
                       <ReferenceLine yAxisId="funding" y={0} stroke="#cbc6ba" strokeDasharray="3 3" />
                       <Bar yAxisId="funding" dataKey="fundingRate" barSize={histBarSize} isAnimationActive={false}>
                         {chartData.map((entry, idx) => (
@@ -996,11 +1062,13 @@
               </div>
             </div>
 
-            {/* PANE 5 (BOTTOM): MODERN AI / ALT-DATA SENTIMENT Z-SCORES + SHARED X-AXIS */}
+            {/* PANE 6 (BOTTOM): MODERN AI / ALT-DATA SENTIMENT Z-SCORES + SHARED X-AXIS */}
             <div className="chart-pane" id="pane-sentiment-z">
               <div className="pane-header">
                 <div className="pane-title-group">
-                  <span className="pane-title">Sentiment Z-Scores (180D Rolling)</span>
+                  <span className="pane-title">
+                    Sentiment Z-Scores ({active.isWeekly ? '52W Rolling' : '180D Rolling'})
+                  </span>
                   <span className="pane-lens-tag quant">AI / Alt-Data</span>
                   <div className="pane-readouts">
                     <span className="pane-readout-item">
@@ -1048,36 +1116,13 @@
                       tick={{ fontSize: 9.5, fill: '#79828d', fontFamily: 'IBM Plex Mono' }}
                       tickFormatter={(v) => `${v > 0 ? '+' : ''}${v}σ`}
                     />
-                    <Tooltip
-                      cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }}
-                      content={() => null}
-                    />
-                    {/* Invisible bar guarantees exact same band scale as main chart */}
+                    <Tooltip cursor={{ stroke: '#9da4ae', strokeWidth: 1, strokeDasharray: '3 3' }} content={() => null} />
                     <Bar yAxisId="sent" dataKey="_align" barSize={1} fill="transparent" isAnimationActive={false} />
                     <ReferenceLine yAxisId="sent" y={2} stroke="#c23531" strokeDasharray="3 3" strokeOpacity={0.45} />
                     <ReferenceLine yAxisId="sent" y={0} stroke="#cbc6ba" strokeDasharray="3 3" strokeOpacity={0.8} />
                     <ReferenceLine yAxisId="sent" y={-2} stroke="#0d7a59" strokeDasharray="3 3" strokeOpacity={0.45} />
-                    <Line
-                      yAxisId="sent"
-                      type="monotone"
-                      dataKey="fearGreedZ"
-                      stroke="#0d7a59"
-                      strokeWidth={1.55}
-                      dot={false}
-                      connectNulls
-                      isAnimationActive={false}
-                    />
-                    <Line
-                      yAxisId="sent"
-                      type="monotone"
-                      dataKey="gtCompositeZ"
-                      stroke="#0f627a"
-                      strokeWidth={1.25}
-                      strokeDasharray="3 2"
-                      dot={false}
-                      connectNulls
-                      isAnimationActive={false}
-                    />
+                    <Line yAxisId="sent" type="monotone" dataKey="fearGreedZ" stroke="#0d7a59" strokeWidth={1.55} dot={false} connectNulls isAnimationActive={false} />
+                    <Line yAxisId="sent" type="monotone" dataKey="gtCompositeZ" stroke="#0f627a" strokeWidth={1.25} strokeDasharray="3 2" dot={false} connectNulls isAnimationActive={false} />
                   </ComposedChart>
                 </ResponsiveContainer>
               </div>
@@ -1097,6 +1142,13 @@
           </aside>
         </main>
 
+        {/* FULL-WIDTH OPEN-SOURCE IN-BROWSER ML MODEL LAB */}
+        <MlModelLabPanel
+          analysis={active}
+          tfjsState={tfjsByTf[timeframe]}
+          onRetrainTfjs={handleRetrainTfjs}
+        />
+
         {/* BOTTOM ARCHITECTURAL DEEP-DIVE ROW */}
         <section className="deep-grid" aria-label="Classical Levels and Quantitative Backtest">
           <ClassicalLevelsPanel analysis={active} />
@@ -1105,7 +1157,7 @@
 
         <footer className="app-footer">
           <span>Data provenance: {feedLabel}</span>
-          <span>Analytical research tool combining classical technical charting and quantitative models — not financial advice.</span>
+          <span>Classical charting &amp; client-side open-source ML (HMM, GARCH, GBDT, TensorFlow.js) — research tool, not financial advice.</span>
         </footer>
       </div>
     );

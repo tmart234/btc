@@ -120,23 +120,24 @@
   };
 
   // ============================================
-  // MULTI-TIMEFRAME VERDICT STRIP (SHORT / MED / LONG)
+  // MULTI-TIMEFRAME VERDICT STRIP (SHORT / MED / LONG / SECULAR 5Y+)
   // ============================================
 
   const MultiTimeframeStrip = ({ analyses, activeTimeframe, onSelect }) => {
-    const order = ['short', 'medium', 'long'];
+    const order = ['short', 'medium', 'long', 'secular'].filter((k) => analyses[k]);
 
-    // Consensus summary across the 3 horizons
+    // Consensus summary across all active horizons
     const counts = { BUY: 0, SELL: 0, HOLD: 0 };
     order.forEach((k) => {
       const act = analyses[k]?.tradeSetups?.action || 'HOLD';
       counts[act] = (counts[act] || 0) + 1;
     });
 
+    const total = order.length;
     let consensusText = 'Mixed across horizons';
-    if (counts.BUY === 3) consensusText = 'Full Bullish Alignment (3/3 Buy)';
-    else if (counts.SELL === 3) consensusText = 'Full Bearish Alignment (3/3 Sell)';
-    else if (counts.HOLD === 3) consensusText = 'Neutral / Wait Across All Horizons';
+    if (counts.BUY === total) consensusText = `Full Bullish Alignment (${total}/${total} Buy)`;
+    else if (counts.SELL === total) consensusText = `Full Bearish Alignment (${total}/${total} Sell)`;
+    else if (counts.HOLD === total) consensusText = 'Neutral / Wait Across All Horizons';
     else {
       const parts = [];
       if (counts.BUY) parts.push(`${counts.BUY} Buy`);
@@ -150,7 +151,7 @@
         <div className="mtf-header-row">
           <div className="section-kicker">
             <icons.Compass size={13} />
-            Multi-Timeframe Recommendations
+            Multi-Horizon Recommendations (90D → 5Y+ Secular)
           </div>
           <div className="mtf-consensus">
             <span>Consensus:</span>
@@ -163,14 +164,16 @@
             const item = analyses[key];
             if (!item) return null;
             const isActive = key === activeTimeframe;
-            const action = item.tradeSetups.action; // 'BUY' | 'SELL' | 'HOLD'
+            const action = item.tradeSetups.action;
             const actionClass = action.toLowerCase();
             const score = item.score;
             const scoreClass = score > 0 ? 'pos' : score < 0 ? 'neg' : 'flat';
             const fillPct = Math.min(50, Math.abs(score) / 2);
             const fillLeft = score >= 0 ? 50 : 50 - fillPct;
 
-            // Choose primary setup R:R to display
+            const mlProb = item.mlPack?.gbdt?.probUp;
+            const hmmState = item.mlPack?.hmm?.current?.state;
+
             const primaryPlan = action === 'SELL' || (action === 'HOLD' && score < 0)
               ? { side: 'S', ...item.tradeSetups.short }
               : { side: 'L', ...item.tradeSetups.long };
@@ -188,7 +191,7 @@
                   <div className="tf-heading">
                     <div className="tf-name-row">
                       <span className="tf-name">{item.tfConfig.label}</span>
-                      {isActive && <span className="tf-active-tag">Active Chart</span>}
+                      {isActive && <span className="tf-active-tag">Active</span>}
                     </div>
                     <span className="tf-meta">
                       {item.tfConfig.horizonLabel} · {item.tfConfig.maLabel}
@@ -205,7 +208,7 @@
 
                 <div className="score-meter-wrap">
                   <div className="score-meter-head">
-                    <span>Composite TA + AI Score</span>
+                    <span>TA + AI Score</span>
                     <span className={`score-val ${scoreClass}`}>
                       {score > 0 ? `+${score}` : score} / 100
                     </span>
@@ -223,15 +226,16 @@
                   <div className="verdict-lens-tags">
                     <span className="lens-mini">
                       <span className="lens-dot classical" />
-                      {item.structure.label}
+                      {item.structure.label.replace('Broadening / Volatile', 'Broadening')}
                     </span>
                     <span className="lens-mini">
                       <span className="lens-dot quant" />
-                      {item.regime.replace('_', ' ')} · ADX {item.adx.toFixed(0)}
+                      {hmmState ? `HMM ${hmmState}` : item.regime.replace('_', ' ')}
+                      {Number.isFinite(mlProb) ? ` · ML ${(mlProb * 100).toFixed(0)}%↑` : ''}
                     </span>
                   </div>
                   <div className="verdict-rr">
-                    {primaryPlan.side} {primaryPlan.rr.toFixed(1)}R · T {utils.formatPrice(primaryPlan.target)}
+                    {primaryPlan.side} {primaryPlan.rr.toFixed(1)}R
                   </div>
                 </div>
               </button>
@@ -262,6 +266,7 @@
     smartSupports,
     smartResistances,
     fib,
+    halvingMarkers,
     score
   }) => {
     if (!xAxisMap || !yAxisMap || !offset || !data || !data.length) return null;
@@ -411,7 +416,7 @@
         </defs>
 
         <g clipPath={`url(#${clipId})`}>
-          {/* AI ±2σ Regression Shaded Envelope */}
+          {/* AI ±2σ Regression / Power-Law Shaded Envelope */}
           {channelPolygon && (
             <polygon
               points={channelPolygon}
@@ -420,6 +425,47 @@
               stroke="none"
             />
           )}
+
+          {/* Bitcoin Halving Cycle Vertical Event Markers (Long 3Y & Secular 5Y+) */}
+          {Array.isArray(halvingMarkers) && halvingMarkers.map((ev, idx) => {
+            const hx = getX(ev.barDate);
+            if (hx === null || hx < plotLeft + 30 || hx > plotRight - 40) return null;
+            return (
+              <g key={`halv-${idx}`}>
+                <line
+                  x1={hx}
+                  x2={hx}
+                  y1={plotTop}
+                  y2={plotBottom}
+                  stroke="#a86408"
+                  strokeWidth={1}
+                  strokeDasharray="3 4"
+                  strokeOpacity={0.55}
+                />
+                <rect
+                  x={hx - 48}
+                  y={plotTop + 4}
+                  width={96}
+                  height={14}
+                  rx={2}
+                  fill="rgba(253, 245, 230, 0.94)"
+                  stroke="#ead59c"
+                  strokeWidth={0.8}
+                />
+                <text
+                  x={hx}
+                  y={plotTop + 13.5}
+                  textAnchor="middle"
+                  fontSize={8}
+                  fontFamily="IBM Plex Mono, monospace"
+                  fontWeight="700"
+                  fill="#8f5404"
+                >
+                  {ev.shortLabel}
+                </text>
+              </g>
+            );
+          })}
 
           {/* Right-Edge Volume Profile (VPVR) + POC */}
           {layers.vpvr && Array.isArray(vp) && vp.map((bucket, idx) => {
@@ -714,33 +760,74 @@
             }
           })}
 
-          {/* Active Trade Plan Target / Stop Guide Lines (Right 22% of Plot, edge-clamped if off-range) */}
+          {/* Subtle Live Spot Price Hairline across plot */}
+          {(() => {
+            const ySpotLine = lastBar ? getY(lastBar.close) : null;
+            if (ySpotLine === null || ySpotLine < plotTop + 2 || ySpotLine > plotBottom - 2) return null;
+            return (
+              <line
+                x1={plotLeft}
+                x2={plotRight}
+                y1={ySpotLine}
+                y2={ySpotLine}
+                stroke="#14171a"
+                strokeWidth={0.9}
+                strokeDasharray="2 4"
+                strokeOpacity={0.32}
+              />
+            );
+          })()}
+
+          {/* Active Trade Plan Target / Stop Guide Lines (Flush-Right, collision-avoided vs. POC/RES/SUP) */}
           {showPlan && activeSetup && (() => {
             const yTarget = getY(activeSetup.target);
             const yStop = getY(activeSetup.stop);
-            const yEntry = getY(activeSetup.entry);
             const targetInRange = yTarget !== null && yTarget > plotTop + 14 && yTarget < plotBottom - 14;
             const stopInRange = yStop !== null && yStop > plotTop + 14 && yStop < plotBottom - 14;
-            const clampedTargetY = yTarget !== null
-              ? Math.max(plotTop + 16, Math.min(plotBottom - 16, yTarget))
-              : null;
             const targetArrow = yTarget !== null && !targetInRange
               ? (yTarget < plotTop + 14 ? '↑ ' : '↓ ')
               : '';
-            const clampedStopY = yStop !== null
-              ? Math.max(plotTop + 16, Math.min(plotBottom - 16, yStop))
-              : null;
             const stopArrow = yStop !== null && !stopInRange
               ? (yStop < plotTop + 14 ? '↑ ' : '↓ ')
               : '';
 
+            // Collect occupied right-edge badge centers (POC, RES, SUP) to avoid collisions
+            const occupiedYs = [];
+            if (layers.vpvr && pocY !== null) occupiedYs.push(pocY);
+            if (layers.structure && resEndY !== null) occupiedYs.push(resEndY - 7.5);
+            if (layers.structure && supEndY !== null) occupiedYs.push(supEndY + 8.5);
+
+            const nudgeBadgeCenter = (rawY, preferUp) => {
+              if (rawY === null) return null;
+              let y = Math.max(plotTop + 10, Math.min(plotBottom - 10, rawY));
+              for (let pass = 0; pass < 4; pass++) {
+                let hit = false;
+                for (let k = 0; k < occupiedYs.length; k++) {
+                  if (Math.abs(y - occupiedYs[k]) < 15.5) {
+                    y = preferUp ? occupiedYs[k] - 16 : occupiedYs[k] + 16;
+                    y = Math.max(plotTop + 10, Math.min(plotBottom - 10, y));
+                    hit = true;
+                  }
+                }
+                if (!hit) break;
+              }
+              occupiedYs.push(y);
+              return y;
+            };
+
+            const badgeW = 84;
+            const badgeX = plotRight - badgeW - 4;
+            const guideStartX = Math.min(badgeX - 18, plotLeft + plotWidth * 0.84);
+            const targetBadgeY = nudgeBadgeCenter(yTarget !== null ? yTarget - 7 : null, true);
+            const stopBadgeY = nudgeBadgeCenter(yStop !== null ? yStop + 7 : null, false);
+
             return (
               <g>
-                {clampedTargetY !== null && (
+                {targetBadgeY !== null && (
                   <g>
                     {targetInRange && (
                       <line
-                        x1={planStartX}
+                        x1={guideStartX}
                         x2={plotRight}
                         y1={yTarget}
                         y2={yTarget}
@@ -750,16 +837,18 @@
                       />
                     )}
                     <rect
-                      x={planStartX}
-                      y={clampedTargetY - 13}
-                      width={84}
+                      x={badgeX}
+                      y={targetBadgeY - 6.5}
+                      width={badgeW}
                       height={13}
                       rx={2}
                       fill="#0d7a59"
+                      stroke="#ffffff"
+                      strokeWidth={0.7}
                     />
                     <text
-                      x={planStartX + 42}
-                      y={clampedTargetY - 3.8}
+                      x={badgeX + badgeW / 2}
+                      y={targetBadgeY + 2.7}
                       textAnchor="middle"
                       fontSize={8.2}
                       fontFamily="IBM Plex Mono, monospace"
@@ -771,11 +860,11 @@
                   </g>
                 )}
 
-                {clampedStopY !== null && (
+                {stopBadgeY !== null && (
                   <g>
                     {stopInRange && (
                       <line
-                        x1={planStartX}
+                        x1={guideStartX}
                         x2={plotRight}
                         y1={yStop}
                         y2={yStop}
@@ -785,16 +874,18 @@
                       />
                     )}
                     <rect
-                      x={planStartX}
-                      y={clampedStopY + 1}
-                      width={84}
+                      x={badgeX}
+                      y={stopBadgeY - 6.5}
+                      width={badgeW}
                       height={13}
                       rx={2}
                       fill="#c23531"
+                      stroke="#ffffff"
+                      strokeWidth={0.7}
                     />
                     <text
-                      x={planStartX + 42}
-                      y={clampedStopY + 10.2}
+                      x={badgeX + badgeW / 2}
+                      y={stopBadgeY + 2.7}
                       textAnchor="middle"
                       fontSize={8.2}
                       fontFamily="IBM Plex Mono, monospace"
@@ -805,23 +896,40 @@
                     </text>
                   </g>
                 )}
-
-                {yEntry !== null && yEntry > plotTop + 4 && yEntry < plotBottom - 4 && (
-                  <line
-                    x1={planStartX}
-                    x2={plotRight}
-                    y1={yEntry}
-                    y2={yEntry}
-                    stroke="#14171a"
-                    strokeWidth={1}
-                    strokeDasharray="2 3"
-                    strokeOpacity={0.5}
-                  />
-                )}
               </g>
             );
           })()}
         </g>
+
+        {/* Unclipped Right-Axis Live Spot Price Callout Tag */}
+        {(() => {
+          const ySpot = lastBar ? getY(lastBar.close) : null;
+          if (ySpot === null || ySpot < plotTop - 4 || ySpot > plotBottom + 4) return null;
+          const clampedSpotY = Math.max(plotTop + 8, Math.min(plotBottom - 8, ySpot));
+          return (
+            <g className="spot-axis-tag">
+              <rect
+                x={plotRight + 2}
+                y={clampedSpotY - 8.5}
+                width={68}
+                height={17}
+                rx={2.5}
+                fill="#14171a"
+              />
+              <text
+                x={plotRight + 36}
+                y={clampedSpotY + 3.2}
+                textAnchor="middle"
+                fontSize={9.5}
+                fontFamily="IBM Plex Mono, monospace"
+                fontWeight="700"
+                fill="#ffffff"
+              >
+                {utils.formatPrice(lastBar.close)}
+              </text>
+            </g>
+          );
+        })()}
       </g>
     );
   };
@@ -861,8 +969,27 @@
         </div>
         {Number.isFinite(d.trendMid) && (
           <div className="chart-tooltip-row">
-            <span className="chart-tooltip-key">AI Reg Fair</span>
+            <span className="chart-tooltip-key">Reg / Power Fair</span>
             <span className="chart-tooltip-val">{utils.formatPrice(d.trendMid)}</span>
+          </div>
+        )}
+        {d.hmmState && (
+          <div className="chart-tooltip-row">
+            <span className="chart-tooltip-key">HMM Regime</span>
+            <span
+              className="chart-tooltip-val"
+              style={{
+                color: d.hmmState === 'BULL' ? '#4ade80' : d.hmmState === 'BEAR' ? '#f87171' : '#fcd34d'
+              }}
+            >
+              {d.hmmState} ({Math.round(Math.max(d.hmmBullProb, d.hmmChopProb, d.hmmBearProb))}%)
+            </span>
+          </div>
+        )}
+        {Number.isFinite(d.garchVolAnn) && (
+          <div className="chart-tooltip-row">
+            <span className="chart-tooltip-key">GARCH Ann Vol</span>
+            <span className="chart-tooltip-val">{(d.garchVolAnn * 100).toFixed(1)}%</span>
           </div>
         )}
         {Number.isFinite(d.formationRes) && (
@@ -1305,7 +1432,7 @@
               <div className="struct-pill-val">{formation.name}</div>
             </div>
             <div className="struct-pill-box">
-              <div className="struct-pill-label">50 / 200 MA Regime</div>
+              <div className="struct-pill-label">{analysis.isWeekly ? '50W / 200W MA Regime' : '50 / 200 MA Regime'}</div>
               <div className="struct-pill-val">{structure.maCross}</div>
             </div>
           </div>
@@ -1488,6 +1615,407 @@
     );
   };
 
+  // ============================================
+  // OPEN-SOURCE IN-BROWSER ML MODEL LAB
+  // (XGBoost-Style GBDT · TensorFlow.js Net · Gaussian HMM · GARCH(1,1))
+  // ============================================
+
+  const MlModelLabPanel = ({
+    analysis,
+    tfjsState,
+    onRetrainTfjs
+  }) => {
+    const { mlPack, tradeSetups, tfConfig } = analysis;
+    if (!mlPack) return null;
+
+    const { hmm, garch, gbdt, forecastLabel } = mlPack;
+    const tfjsReady = tfjsState && tfjsState.status === 'ready';
+    const tfjsTraining = tfjsState && tfjsState.status === 'training';
+
+    // Recompute live Meta-Ensemble blending GBDT + live TF.js Neural Net + HMM Prior
+    const mlApi = window.BTC.ml;
+    const ensemble = mlApi
+      ? mlApi.computeMlEnsemble({ gbdt, tfjs: tfjsReady ? tfjsState : null, hmm, garch })
+      : mlPack.ensemble;
+
+    const classicalVerdict = tradeSetups.action;
+    const mlVerdict = ensemble?.verdict || 'HOLD';
+    const isAligned = classicalVerdict === mlVerdict;
+    const convergenceLabel = isAligned
+      ? `Convergent (${classicalVerdict})`
+      : (classicalVerdict === 'HOLD' || mlVerdict === 'HOLD')
+        ? 'Partial Convergence'
+        : 'Classical vs. ML Divergence';
+
+    const hmmCur = hmm?.current;
+    const topFeatures = (gbdt?.featureImportance || []).slice(0, 4);
+    const maxFeatPct = topFeatures.length ? Math.max(...topFeatures.map(f => f.pct), 1) : 1;
+
+    return (
+      <section className="ml-lab-section" id="ml-model-lab" aria-label="Open-Source In-Browser Machine Learning Suite">
+        <article className="panel">
+          <div className="panel-header">
+            <h2 className="panel-title">
+              <icons.Cpu size={13} />
+              Open-Source In-Browser ML Suite ({tfConfig.label} · {forecastLabel} Target)
+            </h2>
+            <div className="ml-lab-head-actions">
+              <span className="panel-meta">
+                Client-Side · Walk-Forward Embargoed · Zero Server
+              </span>
+              <button
+                id="btn-retrain-tfjs"
+                type="button"
+                className="btn-mini"
+                onClick={onRetrainTfjs}
+                disabled={tfjsTraining}
+              >
+                <icons.Refresh size={11} className={tfjsTraining ? 'spin-icon' : ''} />
+                {tfjsTraining ? 'Training TF.js…' : 'Retrain TF.js'}
+              </button>
+            </div>
+          </div>
+
+          {/* Classical vs. Modern ML Convergence Strip */}
+          <div className="ml-convergence-strip">
+            <div className="ml-lens-compare">
+              <span className="ml-lens-pill">
+                Classical TA Desk:
+                <strong className={classicalVerdict.toLowerCase()}>{classicalVerdict}</strong>
+              </span>
+              <span className="ml-lens-pill">
+                ML Meta-Ensemble ({ensemble?.activeModels || 3} Models):
+                <strong className={mlVerdict.toLowerCase()}>{mlVerdict}</strong>
+              </span>
+              <span className="ml-agree-tag">{convergenceLabel}</span>
+            </div>
+
+            <div className="ml-ensemble-meta">
+              <span>
+                Ensemble P(Up {forecastLabel}):{' '}
+                <strong>{ensemble ? `${(ensemble.probUp * 100).toFixed(1)}%` : '—'}</strong>
+              </span>
+              <span>
+                Cross-Model:{' '}
+                <strong>{ensemble?.agreement || '—'}</strong>
+              </span>
+            </div>
+          </div>
+
+          {/* 4-Model Quantitative & ML Scorecard Grid */}
+          <div className="ml-model-grid">
+            {/* MODEL 1: XGBOOST-STYLE WALK-FORWARD GBDT */}
+            <div className="ml-model-card" id="ml-card-gbdt">
+              <div className="ml-card-head">
+                <div>
+                  <div className="ml-card-title">XGBoost-Style GBDT</div>
+                  <div className="ml-card-sub">2nd-Order Newton · 32 Trees</div>
+                </div>
+                {gbdt && (
+                  <span className={`ml-verdict-mini ${gbdt.verdict.toLowerCase()}`}>
+                    {gbdt.verdict}
+                  </span>
+                )}
+              </div>
+
+              {gbdt ? (
+                <>
+                  <div className="ml-hero-row">
+                    <span className={`ml-hero-num ${gbdt.probUp >= 0.55 ? 'bull' : gbdt.probUp <= 0.45 ? 'bear' : 'hold'}`}>
+                      {(gbdt.probUp * 100).toFixed(1)}%
+                    </span>
+                    <span className="ml-hero-cap">P(Up {forecastLabel})</span>
+                  </div>
+
+                  <div className="ml-prob-bar">
+                    <div className="ml-prob-seg-bull" style={{ width: `${(gbdt.probUp * 100).toFixed(1)}%` }} />
+                    <div className="ml-prob-seg-bear" style={{ width: `${((1 - gbdt.probUp) * 100).toFixed(1)}%` }} />
+                  </div>
+
+                  <div className="ml-kpi-pair">
+                    <div className="ml-kpi-cell">
+                      <span className="ml-kpi-k">OOS Acc</span>
+                      <span className="ml-kpi-v">{gbdt.oosAccuracy.toFixed(1)}%</span>
+                    </div>
+                    <div className="ml-kpi-cell">
+                      <span className="ml-kpi-k">OOS AUC</span>
+                      <span className="ml-kpi-v">{gbdt.oosAuc.toFixed(2)}</span>
+                    </div>
+                    <div className="ml-kpi-cell">
+                      <span className="ml-kpi-k">OOS Sharpe</span>
+                      <span className="ml-kpi-v" style={{ color: gbdt.oosSharpe >= 0 ? 'var(--bull)' : 'var(--bear)' }}>
+                        {gbdt.oosSharpe >= 0 ? '+' : ''}{gbdt.oosSharpe.toFixed(2)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="feat-imp-list">
+                    <div className="feat-imp-title">Top Split Gain Drivers</div>
+                    {topFeatures.map((f) => (
+                      <div key={f.name} className="feat-imp-row">
+                        <span className="feat-imp-name">{f.name}</span>
+                        <div className="feat-imp-track">
+                          <div
+                            className="feat-imp-fill"
+                            style={{ width: `${Math.round((f.pct / maxFeatPct) * 100)}%` }}
+                          />
+                        </div>
+                        <span className="feat-imp-val">{f.pct.toFixed(0)}%</span>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <div className="ml-card-sub">Insufficient labeled bars for walk-forward fit.</div>
+              )}
+            </div>
+
+            {/* MODEL 2: TENSORFLOW.JS DEEP TEMPORAL NEURAL NETWORK */}
+            <div className="ml-model-card" id="ml-card-tfjs">
+              <div className="ml-card-head">
+                <div>
+                  <div className="ml-card-title">TensorFlow.js Neural Net</div>
+                  <div className="ml-card-sub">
+                    {tfjsReady
+                      ? `TF.js ${tfjsState.tfVersion} · ${tfjsState.backend.toUpperCase()} · ${tfjsState.trainMs}ms`
+                      : '16D Lagged Temporal MLP · Adam'}
+                  </div>
+                </div>
+                {tfjsReady ? (
+                  <span className={`ml-verdict-mini ${tfjsState.verdict.toLowerCase()}`}>
+                    {tfjsState.verdict}
+                  </span>
+                ) : (
+                  <span className="ml-verdict-mini quant">
+                    {tfjsTraining ? 'FITTING' : 'QUEUED'}
+                  </span>
+                )}
+              </div>
+
+              {tfjsReady ? (
+                <>
+                  <div className="ml-hero-row">
+                    <span className={`ml-hero-num ${tfjsState.probUp >= 0.55 ? 'bull' : tfjsState.probUp <= 0.45 ? 'bear' : 'hold'}`}>
+                      {(tfjsState.probUp * 100).toFixed(1)}%
+                    </span>
+                    <span className="ml-hero-cap">P(Up {forecastLabel})</span>
+                  </div>
+
+                  <div className="ml-prob-bar">
+                    <div className="ml-prob-seg-bull" style={{ width: `${(tfjsState.probUp * 100).toFixed(1)}%` }} />
+                    <div className="ml-prob-seg-bear" style={{ width: `${((1 - tfjsState.probUp) * 100).toFixed(1)}%` }} />
+                  </div>
+
+                  <div className="ml-kpi-pair">
+                    <div className="ml-kpi-cell">
+                      <span className="ml-kpi-k">OOS Acc</span>
+                      <span className="ml-kpi-v">{tfjsState.oosAccuracy.toFixed(1)}%</span>
+                    </div>
+                    <div className="ml-kpi-cell">
+                      <span className="ml-kpi-k">OOS AUC</span>
+                      <span className="ml-kpi-v">{tfjsState.oosAuc.toFixed(2)}</span>
+                    </div>
+                    <div className="ml-kpi-cell">
+                      <span className="ml-kpi-k">Brier</span>
+                      <span className="ml-kpi-v">{tfjsState.oosBrier.toFixed(3)}</span>
+                    </div>
+                  </div>
+
+                  <div className="garch-cone-list">
+                    <div className="garch-cone-row">
+                      <span>Architecture</span>
+                      <strong>16 → 24 → 12 → 1</strong>
+                    </div>
+                    <div className="garch-cone-row">
+                      <span>Regularization</span>
+                      <strong>L2 0.012 · Drop 0.2</strong>
+                    </div>
+                    <div className="garch-cone-row">
+                      <span>Final BCE Loss</span>
+                      <strong>{tfjsState.finalLoss.toFixed(4)}</strong>
+                    </div>
+                    <div className="garch-cone-row">
+                      <span>OOS Val Split</span>
+                      <strong>{tfjsState.oosSamples} unseen bars</strong>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="tfjs-progress-box">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, fontFamily: 'var(--font-mono)' }}>
+                    <span>
+                      {tfjsState?.status === 'unavailable'
+                        ? (tfjsState.error || 'TF.js unavailable')
+                        : `Training Epoch ${tfjsState?.epoch || 1}/${tfjsState?.totalEpochs || 18}`}
+                    </span>
+                    {Number.isFinite(tfjsState?.loss) && (
+                      <span>Loss {tfjsState.loss.toFixed(3)}</span>
+                    )}
+                  </div>
+                  <div className="tfjs-progress-track">
+                    <div
+                      className="tfjs-progress-fill"
+                      style={{
+                        width: `${Math.round(((tfjsState?.epoch || 1) / (tfjsState?.totalEpochs || 18)) * 100)}%`
+                      }}
+                    />
+                  </div>
+                  <div style={{ fontSize: 10.5, color: 'var(--ink-muted)' }}>
+                    Fitting 16-feature lagged temporal sequence weights live in-browser with H-bar embargo.
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* MODEL 3: 3-STATE GAUSSIAN HIDDEN MARKOV MODEL (HMM) */}
+            <div className="ml-model-card" id="ml-card-hmm">
+              <div className="ml-card-head">
+                <div>
+                  <div className="ml-card-title">3-State Gaussian HMM</div>
+                  <div className="ml-card-sub">Baum-Welch EM · Causal Filter</div>
+                </div>
+                {hmmCur && (
+                  <span className={`ml-verdict-mini ${hmmCur.state.toLowerCase()}`}>
+                    {hmmCur.state}
+                  </span>
+                )}
+              </div>
+
+              {hmm && hmmCur ? (
+                <>
+                  <div className="ml-hero-row">
+                    <span className={`ml-hero-num ${hmmCur.state === 'BULL' ? 'bull' : hmmCur.state === 'BEAR' ? 'bear' : 'hold'}`}>
+                      {Math.round(Math.max(hmmCur.bullProb, hmmCur.chopProb, hmmCur.bearProb) * 100)}%
+                    </span>
+                    <span className="ml-hero-cap">
+                      Stay {(hmmCur.stayProb * 100).toFixed(1)}% · E[d] ~{hmmCur.expectedDurationBars} {hmmCur.unit}
+                    </span>
+                  </div>
+
+                  <div className="ml-prob-bar" title="Bull / Chop / Bear Posterior">
+                    <div className="ml-prob-seg-bull" style={{ width: `${(hmmCur.bullProb * 100).toFixed(1)}%` }} />
+                    <div className="ml-prob-seg-chop" style={{ width: `${(hmmCur.chopProb * 100).toFixed(1)}%` }} />
+                    <div className="ml-prob-seg-bear" style={{ width: `${(hmmCur.bearProb * 100).toFixed(1)}%` }} />
+                  </div>
+
+                  <div className="ml-kpi-pair">
+                    <div className="ml-kpi-cell">
+                      <span className="ml-kpi-k">P(Bull)</span>
+                      <span className="ml-kpi-v" style={{ color: 'var(--bull)' }}>{(hmmCur.bullProb * 100).toFixed(0)}%</span>
+                    </div>
+                    <div className="ml-kpi-cell">
+                      <span className="ml-kpi-k">P(Chop)</span>
+                      <span className="ml-kpi-v" style={{ color: 'var(--hold)' }}>{(hmmCur.chopProb * 100).toFixed(0)}%</span>
+                    </div>
+                    <div className="ml-kpi-cell">
+                      <span className="ml-kpi-k">P(Bear)</span>
+                      <span className="ml-kpi-v" style={{ color: 'var(--bear)' }}>{(hmmCur.bearProb * 100).toFixed(0)}%</span>
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="feat-imp-title" style={{ marginBottom: 4 }}>Markov Transition Matrix A</div>
+                    <table className="hmm-matrix">
+                      <thead>
+                        <tr>
+                          <th>From \ To</th>
+                          <th>Bull</th>
+                          <th>Chop</th>
+                          <th>Bear</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {hmm.stateLabels.map((lbl, rIdx) => (
+                          <tr key={lbl}>
+                            <td>{lbl}</td>
+                            {hmm.transitionMatrix[rIdx].map((p, cIdx) => (
+                              <td key={cIdx} className={rIdx === cIdx ? 'diag' : undefined}>
+                                {(p * 100).toFixed(0)}%
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              ) : (
+                <div className="ml-card-sub">HMM unavailable.</div>
+              )}
+            </div>
+
+            {/* MODEL 4: BOLLERSLEV GARCH(1,1) CONDITIONAL VOLATILITY */}
+            <div className="ml-model-card" id="ml-card-garch">
+              <div className="ml-card-head">
+                <div>
+                  <div className="ml-card-title">GARCH(1,1) Volatility</div>
+                  <div className="ml-card-sub">Bollerslev QMLE · Fan Cone</div>
+                </div>
+                {garch && (
+                  <span className={`ml-verdict-mini ${garch.volRatio >= 1.25 ? 'bear' : garch.volRatio <= 0.8 ? 'bull' : 'quant'}`}>
+                    {garch.volRegime}
+                  </span>
+                )}
+              </div>
+
+              {garch ? (
+                <>
+                  <div className="ml-hero-row">
+                    <span className="ml-hero-num">{(garch.currentVolAnn * 100).toFixed(1)}%</span>
+                    <span className="ml-hero-cap">
+                      LR {(garch.longRunVolAnn * 100).toFixed(1)}% ({garch.volRatio.toFixed(2)}x)
+                    </span>
+                  </div>
+
+                  <div className="ml-kpi-pair">
+                    <div className="ml-kpi-cell">
+                      <span className="ml-kpi-k" style={{ textTransform: 'none' }}>α / β</span>
+                      <span className="ml-kpi-v">{garch.alpha.toFixed(2)}/{garch.beta.toFixed(2)}</span>
+                    </div>
+                    <div className="ml-kpi-cell">
+                      <span className="ml-kpi-k">Persist</span>
+                      <span className="ml-kpi-v">{garch.persistence.toFixed(3)}</span>
+                    </div>
+                    <div className="ml-kpi-cell">
+                      <span className="ml-kpi-k">Half-Life</span>
+                      <span className="ml-kpi-v">
+                        {Math.round(garch.halfLifeBars)}{tfConfig.barUnit === 'weekly' ? 'w' : 'd'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="garch-cone-list">
+                    <div className="feat-imp-title">{forecastLabel} Probabilistic Price Cone</div>
+                    <div className="garch-cone-row">
+                      <span>+2σ Upper Tail</span>
+                      <strong style={{ color: 'var(--bull)' }}>{utils.formatPrice(garch.cone.upper2s)}</strong>
+                    </div>
+                    <div className="garch-cone-row">
+                      <span>±1σ Expected Range</span>
+                      <strong>
+                        {utils.formatPrice(garch.cone.lower1s)} – {utils.formatPrice(garch.cone.upper1s)}
+                      </strong>
+                    </div>
+                    <div className="garch-cone-row">
+                      <span>-2σ Lower Tail</span>
+                      <strong style={{ color: 'var(--bear)' }}>{utils.formatPrice(garch.cone.lower2s)}</strong>
+                    </div>
+                    <div className="garch-cone-row">
+                      <span>{forecastLabel} 95% VaR</span>
+                      <strong style={{ color: 'var(--bear)' }}>-{garch.cone.var95Pct.toFixed(1)}%</strong>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="ml-card-sub">GARCH unavailable.</div>
+              )}
+            </div>
+          </div>
+        </article>
+      </section>
+    );
+  };
+
   // Export to namespace
   window.BTC.components = {
     CHART_GEOMETRY,
@@ -1506,7 +2034,8 @@
     TradePlanPanel,
     DerivativesDeskPanel,
     ClassicalLevelsPanel,
-    BacktestAuditPanel
+    BacktestAuditPanel,
+    MlModelLabPanel
   };
 
 })();

@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>BTC / USD — Classical Charting &amp; Quantitative AI Analyst</title>
+    <title>BTC / USD — Classical Charting &amp; Quantitative ML Research Desk</title>
     <meta
       name="description"
-      content="Bitcoin multi-timeframe technical analysis desk combining classical charting principles (candlesticks, market structure, trendlines, Fibonacci, VPVR) with modern quantitative AI signals across short, medium, and long horizons."
+      content="Bitcoin multi-horizon technical analysis and in-browser machine learning desk combining classical charting (candlesticks, Dow structure, trendlines, Fibonacci, VPVR, 5Y+ weekly cycles) with live Gaussian HMM, GARCH(1,1), walk-forward GBDT, and TensorFlow.js neural models."
     />
 
     <!-- Editorial Financial Typography -->
@@ -33,6 +33,9 @@
     <!-- Recharts 2.12.7 UMD -->
     <script src="https://cdn.jsdelivr.net/npm/recharts@2.12.7/umd/Recharts.min.js"></script>
 
+    <!-- TensorFlow.js 4.22.0 for In-Browser Deep Sequence Neural Network -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+
     <!-- Babel 7 Standalone for JSX compilation (classic React.createElement runtime) -->
     <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.26.10/babel.min.js"></script>
   </head>
@@ -43,23 +46,25 @@
         <div class="state-card">
           <div class="spinner" aria-hidden="true"></div>
           <h2>BTC / USD Research Desk</h2>
-          <p>Loading daily OHLCV, perpetual derivatives, and sentiment series…</p>
+          <p>Loading daily &amp; 9-year weekly OHLCV, perpetual derivatives, and in-browser ML models…</p>
         </div>
       </div>
     </div>
 
     <!--
       Module Loading Order:
-      1. config.js      - Configuration, endpoints, timeframe weights
+      1. config.js      - Configuration, endpoints, 4-horizon weights, halving dates
       2. utils.js       - Math, statistics, regression, formatting utilities
-      3. api.js         - Multi-source market, derivatives, and sentiment loaders
-      4. analysis.js    - Classical TA & quantitative AI signal engine
-      5. components.jsx - Custom SVG icons, candlestick/VPVR/TA chart layers, UI panels
-      6. app.jsx        - Multi-timeframe state orchestration and main layout
+      3. api.js         - Multi-source daily + 9Y weekly OHLCV, derivatives, and sentiment loaders
+      4. ml.js          - Open-source in-browser ML suite (Gaussian HMM, GARCH(1,1), GBDT, TF.js Neural Net)
+      5. analysis.js    - Classical TA & quantitative synthesis engine
+      6. components.jsx - Custom SVG icons, Candlestick/VPVR/TA overlay, ML Lab, UI panels
+      7. app.jsx        - 4-timeframe state orchestration and pixel-aligned chart stack
     -->
     <script src="js/config.js"></script>
     <script src="js/utils.js"></script>
     <script src="js/api.js"></script>
+    <script src="js/ml.js"></script>
     <script src="js/analysis.js"></script>
     <script type="text/babel" data-presets="react" src="js/components.jsx"></script>
     <script type="text/babel" data-presets="react" src="js/app.jsx"></script>
